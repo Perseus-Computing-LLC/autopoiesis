@@ -82,6 +82,17 @@ class AutopoiesisEngine:
             python_path=config.evaluation.python_path,
             enable_mutation_testing=config.evaluation.enable_mutation_testing,
             min_mutation_kill_score=config.evaluation.min_mutation_kill_score,
+            outbound_gate_cmd=config.evaluation.outbound_gate_cmd,
+            audit_ledger_path=(
+                Path(config.evaluation.audit_ledger_path)
+                if config.evaluation.audit_ledger_path
+                else None
+            ),
+            argus_src=(
+                Path(config.evaluation.argus_src)
+                if config.evaluation.argus_src
+                else None
+            ),
         )
         pareto_gate = ParetoGate(
             max_allowed_latency_degradation_pct=config.evaluation.max_latency_degradation_pct,

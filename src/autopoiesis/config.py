@@ -42,6 +42,9 @@ class EvaluationConfig:
     min_mutation_kill_score: float = 0.0
     env_strip: Optional[List[str]] = None
     python_path: Optional[str] = None
+    outbound_gate_cmd: Optional[str] = None
+    audit_ledger_path: Optional[str] = None
+    argus_src: Optional[str] = None
 
 
 def _flag(value: Any, key: str) -> bool:
@@ -109,6 +112,9 @@ class AutopoiesisConfig:
                 min_mutation_kill_score=float(eval_data.get("min_mutation_kill_score", 0.0)),
                 env_strip=list(eval_data["env_strip"]) if eval_data.get("env_strip") is not None else None,
                 python_path=eval_data.get("python_path"),
+                outbound_gate_cmd=eval_data.get("outbound_gate_cmd"),
+                audit_ledger_path=eval_data.get("audit_ledger_path"),
+                argus_src=eval_data.get("argus_src"),
             ),
             deployment=DeploymentConfig(
                 branch=deploy_data.get("branch", "main"),

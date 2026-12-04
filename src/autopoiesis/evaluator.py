@@ -17,6 +17,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from autopoiesis.models import FitnessReport, MutationProposal
 from autopoiesis.mutation_test import DifferentialMutationTester
+from autopoiesis.security import run_outbound_gate, scan_diff_for_secrets, verify_audit_chain
 
 DEFAULT_ENV_STRIP: Tuple[str, ...] = (
     "KIBISIS_PASSPHRASE",
@@ -444,6 +445,9 @@ class SubprocessFitnessEvaluator(FitnessEvaluator):
         python_path: Optional[str] = None,
         enable_mutation_testing: bool = False,
         min_mutation_kill_score: float = 0.0,
+        outbound_gate_cmd: Optional[str] = None,
+        audit_ledger_path: Optional[Path] = None,
+        argus_src: Optional[Path] = None,
     ):
         self.golden_test_cmd = golden_test_cmd
         self.benchmark_cmd = benchmark_cmd
@@ -452,6 +456,9 @@ class SubprocessFitnessEvaluator(FitnessEvaluator):
         self.python_path = python_path
         self.enable_mutation_testing = enable_mutation_testing
         self.min_mutation_kill_score = min_mutation_kill_score
+        self.outbound_gate_cmd = outbound_gate_cmd
+        self.audit_ledger_path = Path(audit_ledger_path) if audit_ledger_path else None
+        self.argus_src = Path(argus_src) if argus_src else None
 
     def _build_env(self, worktree: Path) -> Dict[str, str]:
         strip = set(self.env_strip)
@@ -693,6 +700,32 @@ class SubprocessFitnessEvaluator(FitnessEvaluator):
                     "reason": "mutation has empty diff or target_files",
                 }
 
+        # 4. OpSec Secret Scan & External Outbound Gate (M4)
+        secret_findings = scan_diff_for_secrets(
+            mutation.diff, worktree=worktree, target_files=mutation.target_files
+        )
+        opsec_passed = len(secret_findings) == 0
+        outbound_gate_error: Optional[str] = None
+        if self.outbound_gate_cmd and opsec_passed:
+            gate_ok, outbound_gate_error = run_outbound_gate(
+                self.outbound_gate_cmd,
+                worktree=worktree,
+                target_files=mutation.target_files,
+                env=sub_env,
+                timeout_seconds=min(self.timeout_seconds, 60),
+            )
+            if not gate_ok:
+                opsec_passed = False
+
+        # 5. Argus Audit Chain Continuity Check (M4)
+        audit_chain_valid = True
+        audit_chain_details: Optional[Dict[str, Any]] = None
+        if self.audit_ledger_path is not None:
+            audit_chain_details = verify_audit_chain(
+                self.audit_ledger_path, argus_src=self.argus_src
+            )
+            audit_chain_valid = bool(audit_chain_details["valid"])
+
         details: Dict[str, Any] = {
             "golden_stdout": golden["golden_stdout"],
             "golden_error": golden["golden_error"],
@@ -703,7 +736,14 @@ class SubprocessFitnessEvaluator(FitnessEvaluator):
             "junit_test_time_ms": golden["junit_test_time_ms"],
             "noop_mutation": noop_mutation,
             "trivial_challenge": trivial_challenge,
+            "opsec": {
+                "passed": opsec_passed,
+                "findings": secret_findings,
+                "outbound_gate_error": outbound_gate_error,
+            },
         }
+        if audit_chain_details is not None:
+            details["audit_chain"] = audit_chain_details
         if mutation_details is not None:
             details["mutation_testing"] = mutation_details
 
@@ -717,8 +757,8 @@ class SubprocessFitnessEvaluator(FitnessEvaluator):
             target_defect_rate=0.0 if (synthetic_failed == 0 and not noop_mutation and not trivial_challenge) else 1.0,
             p95_latency_ms=golden["latency_ms"],
             memory_peak_mb=128.0,
-            opsec_passed=True,
-            audit_chain_valid=True,
+            opsec_passed=opsec_passed,
+            audit_chain_valid=audit_chain_valid,
             mutation_kill_score=mutation_kill_score,
             details=details,
         )
