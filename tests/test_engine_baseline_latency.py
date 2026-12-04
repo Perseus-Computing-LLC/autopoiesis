@@ -141,3 +141,10 @@ def test_pareto_gate_latency_boundary_2pct():
     assert slow.is_pareto_dominant is False
     assert slow.performance_acceptable is False
     assert any("Performance degradation" in r for r in slow.rejection_reasons)
+
+    dropped = _rep("c_dropped", 100.0)
+    dropped.golden_tests_passed = 9
+    verdict_dropped = gate.evaluate_candidate(dropped, baseline_report=baseline)
+    assert verdict_dropped.is_pareto_dominant is False
+    assert verdict_dropped.zero_regression is False
+    assert any("golden passed count dropped" in r for r in verdict_dropped.rejection_reasons)

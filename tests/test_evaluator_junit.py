@@ -127,3 +127,16 @@ def test_subprocess_env_stripping_python_path_and_no_bytecode_pollution(tmp_path
     assert list(tmp_path.rglob("*.pyc")) == []
     assert not (tmp_path / ".pytest_cache").exists()
     assert list(tmp_path.rglob("*.xml")) == []
+
+
+def test_all_skipped_golden_suite_fails_closed_and_dashdash_cmd_works(tmp_path: Path):
+    (tmp_path / "test_skip.py").write_text(
+        "import pytest\n@pytest.mark.skip(reason='evasion')\ndef test_s():\n    assert False\n",
+        encoding="utf-8",
+    )
+    ev = SubprocessFitnessEvaluator(golden_test_cmd="pytest -q -- test_skip.py")
+    rep = ev.evaluate(_proposal(tmp_path), [])
+    assert rep.golden_tests_passed == 0
+    assert rep.golden_tests_failed == 1
+    assert rep.test_pass_rate == 0.0
+    assert rep.details["junit_counts"]["skipped"] == 1

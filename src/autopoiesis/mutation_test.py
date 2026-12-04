@@ -6,6 +6,7 @@ import ast
 import copy
 import dataclasses
 import os
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -177,13 +178,37 @@ class DifferentialMutationTester:
         env["PYTHONPATH"] = f"{entry}:{existing_pp}" if existing_pp else entry
         return env
 
-    @staticmethod
-    def _normalize_command(cmd: str) -> str:
+    def _normalize_command(self, cmd: str) -> str:
         if cmd == "pytest":
-            return f"{sys.executable} -m pytest"
-        if cmd.startswith("pytest "):
-            return f"{sys.executable} -m {cmd}"
-        return cmd
+            cmd = f"{sys.executable} -m pytest"
+        elif cmd.startswith("pytest "):
+            cmd = f"{sys.executable} -m {cmd}"
+        if any(meta in cmd for meta in ("&&", "||", ";", "|", ">", "<", "\n")):
+            return cmd
+        try:
+            tokens = shlex.split(cmd)
+        except ValueError:
+            return cmd
+        if not tokens:
+            return cmd
+        is_pytest = Path(tokens[0]).name in ("pytest", "py.test") or (
+            len(tokens) >= 3 and tokens[1] == "-m" and tokens[2] == "pytest"
+        )
+        if not is_pytest:
+            return cmd
+        has_no_cache = any(t in ("no:cacheprovider", "-pno:cacheprovider") for t in tokens)
+        has_rootdir = any(t == "--rootdir" or t.startswith("--rootdir=") for t in tokens)
+        extra: List[str] = []
+        if not has_no_cache:
+            extra.extend(["-p", "no:cacheprovider"])
+        if not has_rootdir:
+            extra.append(f"--rootdir={self.sandbox_path}")
+        if not extra:
+            return cmd
+        if "--" in tokens:
+            idx = tokens.index("--")
+            return shlex.join([*tokens[:idx], *extra, *tokens[idx:]])
+        return shlex.join([*tokens, *extra])
 
     def get_diff_lines(self, target_files: List[str]) -> Dict[Path, Set[int]]:
         """Parse git diff to extract modified line numbers per file."""

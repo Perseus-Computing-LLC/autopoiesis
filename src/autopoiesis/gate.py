@@ -41,6 +41,16 @@ class ParetoGate:
             rejections.append(
                 f"Regression detected: {candidate_report.golden_tests_failed} golden tests failed."
             )
+        elif (
+            baseline_report is not None
+            and baseline_report.golden_tests_passed > 0
+            and candidate_report.golden_tests_passed < baseline_report.golden_tests_passed
+        ):
+            zero_regression = False
+            rejections.append(
+                f"Regression detected: golden passed count dropped from "
+                f"{baseline_report.golden_tests_passed} to {candidate_report.golden_tests_passed}."
+            )
 
         # 2. Defect Remediation Check
         defect_eliminated = (

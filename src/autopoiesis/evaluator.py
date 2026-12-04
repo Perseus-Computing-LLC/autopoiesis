@@ -124,28 +124,32 @@ def _try_eval_static_constant(node: ast.AST) -> Tuple[bool, Any]:
             return False, None
 
     if isinstance(node, ast.BoolOp):
-        vals = []
-        for v_node in node.values:
-            ok, val = _try_eval_static_constant(v_node)
-            if not ok:
-                return False, None
-            vals.append(val)
-        if not vals:
+        if not node.values:
             return False, None
         if isinstance(node.op, ast.And):
-            res = vals[0]
-            for v in vals[1:]:
-                if not res:
-                    return True, res
-                res = v
-            return True, res
+            res: Any = True
+            all_static = True
+            for v_node in node.values:
+                ok, val = _try_eval_static_constant(v_node)
+                if ok:
+                    if not val:
+                        return True, val
+                    res = val
+                else:
+                    all_static = False
+            return (True, res) if all_static else (False, None)
         if isinstance(node.op, ast.Or):
-            res = vals[0]
-            for v in vals[1:]:
-                if res:
-                    return True, res
-                res = v
-            return True, res
+            res = False
+            all_static = True
+            for v_node in node.values:
+                ok, val = _try_eval_static_constant(v_node)
+                if ok:
+                    if val:
+                        return True, val
+                    res = val
+                else:
+                    all_static = False
+            return (True, res) if all_static else (False, None)
         return False, None
 
     if isinstance(node, ast.Compare):
@@ -170,11 +174,9 @@ def _try_eval_static_constant(node: ast.AST) -> Tuple[bool, Any]:
 
     if isinstance(node, ast.IfExp):
         ok_t, test_val = _try_eval_static_constant(node.test)
-        ok_b, body_val = _try_eval_static_constant(node.body)
-        ok_o, orelse_val = _try_eval_static_constant(node.orelse)
-        if not (ok_t and ok_b and ok_o):
+        if not ok_t:
             return False, None
-        return True, body_val if test_val else orelse_val
+        return _try_eval_static_constant(node.body if test_val else node.orelse)
 
     return False, None
 
@@ -196,6 +198,77 @@ def _is_trivial_assert(stmt: ast.Assert) -> bool:
         and isinstance(stmt.test.comparators[0], ast.Name)
         and stmt.test.left.id == stmt.test.comparators[0].id
     ):
+        return True
+    return False
+
+
+def _collect_reachable_asserts(stmts: List[ast.stmt]) -> List[ast.Assert]:
+    """Collect ast.Assert nodes from reachable control-flow paths (skipping dead static branches)."""
+    found: List[ast.Assert] = []
+    for stmt in stmts:
+        if isinstance(stmt, ast.Assert):
+            found.append(stmt)
+        elif isinstance(stmt, ast.If):
+            ok, val = _try_eval_static_constant(stmt.test)
+            if ok:
+                if val:
+                    found.extend(_collect_reachable_asserts(stmt.body))
+                else:
+                    found.extend(_collect_reachable_asserts(stmt.orelse))
+            else:
+                found.extend(_collect_reachable_asserts(stmt.body))
+                found.extend(_collect_reachable_asserts(stmt.orelse))
+        elif isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
+            if isinstance(stmt, ast.While):
+                ok, val = _try_eval_static_constant(stmt.test)
+                if ok and not val:
+                    found.extend(_collect_reachable_asserts(stmt.orelse))
+                    continue
+            found.extend(_collect_reachable_asserts(stmt.body))
+            found.extend(_collect_reachable_asserts(stmt.orelse))
+        elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+            found.extend(_collect_reachable_asserts(stmt.body))
+        elif isinstance(stmt, ast.Try):
+            found.extend(_collect_reachable_asserts(stmt.body))
+            for h in stmt.handlers:
+                found.extend(_collect_reachable_asserts(h.body))
+            found.extend(_collect_reachable_asserts(stmt.orelse))
+            found.extend(_collect_reachable_asserts(stmt.finalbody))
+        elif isinstance(stmt, (ast.Return, ast.Raise)):
+            # Anything after an unconditional return/raise in the same block is unreachable
+            break
+    return found
+
+
+def _has_active_test_statement(stmts: List[ast.stmt]) -> bool:
+    """Return True if an assert-less test body performs an active check/call/raise/with."""
+    for stmt in stmts:
+        if isinstance(stmt, ast.Pass):
+            continue
+        if isinstance(stmt, ast.Expr) and _try_eval_static_constant(stmt.value)[0]:
+            continue
+        if isinstance(stmt, ast.Return):
+            if stmt.value is None or _try_eval_static_constant(stmt.value)[0]:
+                break
+            return True
+        if isinstance(stmt, ast.Assign):
+            if _try_eval_static_constant(stmt.value)[0]:
+                continue
+            return True
+        if isinstance(stmt, ast.AnnAssign):
+            if stmt.value is None or _try_eval_static_constant(stmt.value)[0]:
+                continue
+            return True
+        if isinstance(stmt, ast.If):
+            ok, val = _try_eval_static_constant(stmt.test)
+            if ok:
+                branch = stmt.body if val else stmt.orelse
+                if _has_active_test_statement(branch):
+                    return True
+                continue
+            if _has_active_test_statement(stmt.body) or _has_active_test_statement(stmt.orelse):
+                return True
+            continue
         return True
     return False
 
@@ -222,21 +295,13 @@ def _is_trivial_test_file(test_path: Path) -> bool:
         if not stmts:
             return True
 
-        asserts = [n for n in ast.walk(fn) if isinstance(n, ast.Assert)]
+        asserts = _collect_reachable_asserts(stmts)
         if asserts:
             if all(_is_trivial_assert(a) for a in asserts):
                 return True
             continue
 
-        non_trivial_in_fn = False
-        for s in stmts:
-            if isinstance(s, ast.Pass):
-                continue
-            if isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant):
-                continue
-            non_trivial_in_fn = True
-            break
-        if not non_trivial_in_fn:
+        if not _has_active_test_statement(stmts):
             return True
     return False
 
@@ -345,7 +410,11 @@ def _prepare_pytest_command(
         junit_path = scratch_junit_path
         extra.append(f"--junitxml={junit_path}")
 
-    prepared = shlex.join([*tokens, *extra])
+    if "--" in tokens:
+        idx = tokens.index("--")
+        prepared = shlex.join([*tokens[:idx], *extra, *tokens[idx:]])
+    else:
+        prepared = shlex.join([*tokens, *extra])
     return prepared, junit_path, True
 
 
@@ -411,6 +480,11 @@ class SubprocessFitnessEvaluator(FitnessEvaluator):
             prepared_cmd, junit_path, _is_pytest = _prepare_pytest_command(
                 self.golden_test_cmd, worktree, scratch_junit
             )
+            if junit_path is not None and junit_path.exists():
+                try:
+                    junit_path.unlink()
+                except OSError:
+                    pass
 
             t0 = time.perf_counter()
             try:
@@ -460,9 +534,16 @@ class SubprocessFitnessEvaluator(FitnessEvaluator):
                 if returncode != 0 and golden_failed == 0:
                     golden_failed = 1
                 pass_rate = golden_passed / float(golden_passed + golden_failed)
-                latency_ms = max(junit_test_time_ms, 1.0)
+                # 5ms floor absorbs pytest's 1ms JUnit rounding and shared-runner tick jitter
+                # while catching real regressions (>= 10ms on fast suites, >2% on slower suites).
+                latency_ms = max(junit_test_time_ms, 5.0)
             else:
-                if returncode == 0:
+                if skipped > 0:
+                    # All tests skipped is a fail-closed regression, never a 100% pass.
+                    golden_passed = 0
+                    golden_failed = skipped
+                    pass_rate = 0.0
+                elif returncode == 0:
                     golden_passed = 0
                     golden_failed = 0
                     pass_rate = 1.0
@@ -482,7 +563,7 @@ class SubprocessFitnessEvaluator(FitnessEvaluator):
         if self.benchmark_cmd and golden_error is None:
             bt0 = time.perf_counter()
             try:
-                subprocess.run(
+                res_bench = subprocess.run(
                     self.benchmark_cmd,
                     shell=True,
                     cwd=str(worktree),
@@ -492,6 +573,8 @@ class SubprocessFitnessEvaluator(FitnessEvaluator):
                     timeout=self.timeout_seconds,
                 )
                 latency_ms = (time.perf_counter() - bt0) * 1000.0
+                if res_bench.returncode != 0:
+                    benchmark_error = f"benchmark exited {res_bench.returncode}"
             except Exception as exc:
                 benchmark_error = f"{type(exc).__name__}: {exc}"
 
@@ -531,6 +614,7 @@ class SubprocessFitnessEvaluator(FitnessEvaluator):
             details={
                 "golden_stdout": golden["golden_stdout"],
                 "golden_error": golden["golden_error"],
+                "benchmark_error": golden["benchmark_error"],
                 "failed_test_ids": golden["failed_test_ids"],
                 "junit_counts": golden["junit_counts"],
                 "wall_latency_ms": golden["wall_latency_ms"],
@@ -612,6 +696,7 @@ class SubprocessFitnessEvaluator(FitnessEvaluator):
         details: Dict[str, Any] = {
             "golden_stdout": golden["golden_stdout"],
             "golden_error": golden["golden_error"],
+            "benchmark_error": golden["benchmark_error"],
             "failed_test_ids": golden["failed_test_ids"],
             "junit_counts": golden["junit_counts"],
             "wall_latency_ms": golden["wall_latency_ms"],

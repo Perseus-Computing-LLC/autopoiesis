@@ -59,6 +59,9 @@ def test_evaluator_wires_differential_mutation_tester_and_kills_all_mutants(tmp_
     assert mt["total_mutants"] == 2
     assert mt["killed_mutants"] == 2
     assert mt["survived_mutants"] == 0
+    # Worktree cleanliness: mutation testing must not pollute sandbox with .pytest_cache or __pycache__
+    assert not (repo / ".pytest_cache").exists()
+    assert list(repo.rglob("__pycache__")) == []
 
     verdict = ParetoGate(min_mutation_kill_score=1.0).evaluate_candidate(report)
     assert verdict.is_pareto_dominant is True
@@ -161,6 +164,14 @@ def test_pareto_gate_rejects_unmeasured_mutation_score_when_required_unless_exem
         "assert True and (3 > 1)",
         "x = 42\n    assert 1 == 1",
         "x = 42\n    assert x == x",
+        "import app\n    assert True or app.broken()",
+        "import app\n    assert 1 or app.broken()",
+        "import app\n    assert (True if True else app.broken())",
+        "import app\n    assert (app.broken() if False else True)",
+        "import app\n    if False:\n        assert app.broken()\n    assert True",
+        "1 + 1",
+        "return None",
+        "x = 1",
         "pass",
     ],
 )

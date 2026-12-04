@@ -6,8 +6,10 @@ import abc
 import datetime
 import hashlib
 import json
+import logging
 import math
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -15,6 +17,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from autopoiesis.models import FailureCluster, MutationProposal, ParetoVerdict, PromotionReceipt
+
+logger = logging.getLogger(__name__)
 
 # Optional integration with Argus append-only audit ledger. The package is used when it is installed, or when
 # its source directory is named explicitly (GitPromotionManager(argus_src=...) or AUTOPOIESIS_ARGUS_SRC).
@@ -75,6 +79,14 @@ def _atomic_write_text(path: Path, content: str) -> None:
         raise
 
 
+def _has_bounded_token(haystack: str, needle: str) -> bool:
+    """Return True if `needle` occurs in `haystack` bounded by non-identifier characters."""
+    if not needle:
+        return False
+    pattern = rf"(?<![a-z0-9_.-]){re.escape(needle)}(?![a-z0-9_.-])"
+    return re.search(pattern, haystack) is not None
+
+
 def _exact_match(
     record: Dict[str, Any], mutation: MutationProposal, cluster: Optional[FailureCluster]
 ) -> bool:
@@ -97,7 +109,11 @@ def _signature_match(
         return False
     rec_id_lower = rec_id.lower()
     rationale_lower = (mutation.rationale or "").lower()
-    if rec_id_lower in rationale_lower:
+
+    # Only match explicit identifier mentions in rationale (bounded, dotted or >= 4 chars)
+    if ("." in rec_id_lower or len(rec_id_lower) >= 4) and _has_bounded_token(
+        rationale_lower, rec_id_lower
+    ):
         return True
 
     if cluster is not None:
@@ -110,21 +126,15 @@ def _signature_match(
             suffix = rec_id_lower[len(tool) + 1 :]
             phrase = suffix.replace("_", " ").replace("-", " ").strip()
             haystack = f"{cluster.template or ''} {cluster.failure_class or ''} {mutation.rationale or ''}".lower()
-            if phrase and phrase in haystack:
+            if phrase and re.search(rf"\b{re.escape(phrase)}\b", haystack):
                 return True
-            content_lower = str(record.get("content") or "").lower()
-            # Match distinctive words from suffix against both cluster template and content
-            words = [w for w in phrase.split() if len(w) >= 3]
-            if words and all(w in haystack for w in words):
+            # For multi-word suffixes, require every token (including negations like not/no)
+            # to match as a whole word — never collapse a multi-word slug to a single word.
+            tokens = [w for w in phrase.split() if w]
+            if len(tokens) >= 2 and all(
+                re.search(rf"\b{re.escape(w)}\b", haystack) for w in tokens
+            ):
                 return True
-            if cluster.template:
-                tmpl_words = [
-                    w.strip(":'\"(),.")
-                    for w in cluster.template.lower().split()
-                    if not w.startswith("<") and len(w.strip(":'\"(),.")) >= 4
-                ]
-                if len(tmpl_words) >= 2 and sum(1 for w in tmpl_words if w in content_lower) >= 2:
-                    return True
     return False
 
 
@@ -160,6 +170,25 @@ class GitPromotionManager(DeploymentManager):
         self.invariants_json_path = Path(invariants_json_path).resolve() if invariants_json_path else None
         self.invariants_txt_path = Path(invariants_txt_path).resolve() if invariants_txt_path else None
 
+    def _validate_invariants_store(self) -> None:
+        """Fail closed before mutating the release branch if a configured invariants file is corrupt."""
+        if self.invariants_json_path is None or not self.invariants_json_path.is_file():
+            return
+        try:
+            raw = json.loads(self.invariants_json_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise PromotionError(
+                f"invariants store {self.invariants_json_path} is unreadable or corrupt: {exc}"
+            ) from exc
+        if not isinstance(raw, (dict, list)):
+            raise PromotionError(
+                f"invariants store {self.invariants_json_path} must be a JSON object or list"
+            )
+        if isinstance(raw, dict) and "active_invariants" in raw and not isinstance(raw["active_invariants"], list):
+            raise PromotionError(
+                f"invariants store {self.invariants_json_path} has non-list active_invariants"
+            )
+
     def _evict_invariants(
         self,
         release_id: str,
@@ -176,7 +205,12 @@ class GitPromotionManager(DeploymentManager):
         if self.invariants_json_path is None or not self.invariants_json_path.is_file():
             return None
 
-        raw = json.loads(self.invariants_json_path.read_text(encoding="utf-8"))
+        try:
+            raw = json.loads(self.invariants_json_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            logger.warning("Failed reading invariants store %s: %s", self.invariants_json_path, exc)
+            return ([], 0)
+
         if isinstance(raw, dict):
             records = raw.get("active_invariants")
             if not isinstance(records, list):
@@ -194,50 +228,76 @@ class GitPromotionManager(DeploymentManager):
         evicted_ids: List[str] = []
         reclaimed_tokens = 0
         changed = False
+        invariants_map = (
+            raw.get("invariants")
+            if isinstance(raw, dict) and isinstance(raw.get("invariants"), dict)
+            else None
+        )
+        efficacy_map = (
+            raw.get("efficacy_tracker")
+            if isinstance(raw, dict) and isinstance(raw.get("efficacy_tracker"), dict)
+            else None
+        )
 
         for rec in matches:
             current_status = str(rec.get("status") or "")
-            if current_status == "graduated_to_code":
-                # Idempotent: already graduated to code, preserve existing distillation metadata
+            if current_status in _EVICTED_STATUSES:
+                # Idempotent: already graduated to code or retired; do not overwrite or double-count
                 continue
-            rec["status"] = "graduated_to_code"
-            rec["distilled"] = {
+            distilled_meta = {
                 "release_id": release_id,
                 "commit_sha": commit_sha,
                 "at": now_iso,
             }
-            evicted_ids.append(str(rec.get("id") or mutation.cluster_id))
+            rec["status"] = "graduated_to_code"
+            rec["distilled"] = distilled_meta
+            rec_id = str(rec.get("id") or mutation.cluster_id)
+            evicted_ids.append(rec_id)
             content_text = str(rec.get("content") or "")
             if content_text:
                 reclaimed_tokens += math.ceil(len(content_text) / 4)
+
+            # Sync Telarch v3 top-level invariants & efficacy_tracker maps when present
+            if invariants_map is not None and isinstance(invariants_map.get(rec_id), dict):
+                invariants_map[rec_id]["status"] = "graduated_to_code"
+                invariants_map[rec_id]["injectable"] = False
+                invariants_map[rec_id]["distilled"] = distilled_meta
+            if efficacy_map is not None and isinstance(efficacy_map.get(rec_id), dict):
+                efficacy_map[rec_id]["status"] = "graduated_to_code"
+                efficacy_map[rec_id]["injectable"] = False
             changed = True
 
         active_records = [
             r for r in dict_records if str(r.get("status") or "") not in _EVICTED_STATUSES
         ]
 
-        if changed:
-            if isinstance(raw, dict):
-                if "included_count" in raw:
-                    raw["included_count"] = len(active_records)
-                if "tokens_consumed" in raw and isinstance(raw["tokens_consumed"], int):
-                    raw["tokens_consumed"] = max(0, raw["tokens_consumed"] - reclaimed_tokens)
-            _atomic_write_text(self.invariants_json_path, json.dumps(raw, indent=2) + "\n")
+        try:
+            if changed:
+                if isinstance(raw, dict):
+                    if "included_count" in raw:
+                        raw["included_count"] = len(active_records)
+                    if "tokens_consumed" in raw and isinstance(raw["tokens_consumed"], int):
+                        raw["tokens_consumed"] = max(0, raw["tokens_consumed"] - reclaimed_tokens)
+                _atomic_write_text(self.invariants_json_path, json.dumps(raw, indent=2) + "\n")
 
-        if self.invariants_txt_path is not None:
-            lines = [
-                f"- {r['content']}"
-                for r in active_records
-                if isinstance(r.get("content"), str) and r["content"].strip()
-            ]
-            txt_content = ("\n".join(lines) + "\n") if lines else ""
-            existing_txt = (
-                self.invariants_txt_path.read_text(encoding="utf-8")
-                if self.invariants_txt_path.is_file()
-                else None
-            )
-            if changed or existing_txt != txt_content:
-                _atomic_write_text(self.invariants_txt_path, txt_content)
+            if self.invariants_txt_path is not None:
+                lines = [
+                    f"- {r['content']}"
+                    for r in active_records
+                    if isinstance(r.get("content"), str) and r["content"].strip()
+                ]
+                txt_content = ("\n".join(lines) + "\n") if lines else ""
+                existing_txt: Optional[str] = None
+                if self.invariants_txt_path.is_file():
+                    try:
+                        existing_txt = self.invariants_txt_path.read_text(encoding="utf-8")
+                    except (OSError, UnicodeDecodeError):
+                        existing_txt = None
+                if changed or existing_txt != txt_content:
+                    _atomic_write_text(self.invariants_txt_path, txt_content)
+        except OSError as exc:
+            logger.warning("Failed writing evicted invariants state: %s", exc)
+            return ([], 0)
 
         return (evicted_ids, reclaimed_tokens)
 
@@ -360,8 +420,9 @@ class GitPromotionManager(DeploymentManager):
     ) -> PromotionReceipt:
         """Commit the candidate, fast-forward the release branch to it, distill invariants, then attest.
 
-        Raises PromotionError when the commit is not on the release branch afterwards; in that case no
-        invariant eviction, no ledger event, no attestation card and no receipt exist.
+        Raises PromotionError when the commit is not on the release branch afterwards (or when a
+        configured invariants store fails pre-validation); in that case no invariant eviction,
+        no ledger event, no attestation card and no receipt exist.
         """
         if not verdict.is_pareto_dominant:
             raise ValueError(f"Cannot promote non-dominant candidate {mutation.proposal_id}")
@@ -370,6 +431,9 @@ class GitPromotionManager(DeploymentManager):
         old_tip = self._release_tip()
         if old_tip is None:
             raise PromotionError(f"release branch {self.release_branch!r} does not exist in {self.repo_path}")
+
+        # Pre-validate configured invariants store before mutating the release branch
+        self._validate_invariants_store()
 
         # 1. Commit in worktree
         commit_msg = (

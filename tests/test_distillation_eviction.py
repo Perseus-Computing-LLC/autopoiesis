@@ -223,6 +223,227 @@ def test_failed_promotion_does_not_touch_invariants_files(tmp_path: Path, monkey
     assert inv_txt.read_text(encoding="utf-8") == before_txt
 
 
+def test_corrupt_invariants_json_fails_closed_before_advancing_release_branch(tmp_path: Path, monkeypatch):
+    inv_json = tmp_path / "active_invariants.json"
+    inv_txt = tmp_path / "active_invariants.txt"
+    inv_json.write_text("{not valid json", encoding="utf-8")
+    inv_txt.write_text("- keep me\n", encoding="utf-8")
+
+    repo, _wt, mutation, verdict = _setup_promotion_worktree(tmp_path, monkeypatch)
+    tip_before = _git(repo, "rev-parse", "main")
+
+    mgr = GitPromotionManager(
+        repo,
+        release_branch="main",
+        invariants_json_path=inv_json,
+        invariants_txt_path=inv_txt,
+    )
+    with pytest.raises(PromotionError, match="unreadable or corrupt"):
+        mgr.promote_mutation(mutation, verdict)
+
+    # Release branch must remain at old tip; no unattested partial promotion
+    assert _git(repo, "rev-parse", "main") == tip_before
+    assert not (repo / ".autopoiesis" / "attestations").exists()
+
+    # Non-UTF-8 bytes in invariants_json also fail closed before touching main
+    inv_json.write_bytes(b"\xff\xfeinvalid")
+    with pytest.raises(PromotionError, match="unreadable or corrupt"):
+        mgr.promote_mutation(mutation, verdict)
+    assert _git(repo, "rev-parse", "main") == tip_before
+
+
+def test_non_utf8_invariants_txt_recovers_atomically_without_skipping_attestation(tmp_path: Path, monkeypatch):
+    inv_json, inv_txt, _ = _write_live_like_invariants(tmp_path)
+    inv_txt.write_bytes(b"\xff\xfeinvalid")
+
+    repo, _wt, mutation, verdict = _setup_promotion_worktree(
+        tmp_path, monkeypatch, cluster_id="terminal.command_not_found"
+    )
+    mgr = GitPromotionManager(
+        repo,
+        release_branch="main",
+        invariants_json_path=inv_json,
+        invariants_txt_path=inv_txt,
+    )
+    receipt = mgr.promote_mutation(mutation, verdict)
+    assert receipt.distilled_prompt_invariants == ["terminal.command_not_found"]
+    assert (repo / ".autopoiesis" / "attestations" / f"{receipt.release_id}.json").is_file()
+    # active_invariants.txt was atomically healed to valid UTF-8 excluding the graduated rule
+    healed = inv_txt.read_text(encoding="utf-8")
+    assert "command not found" not in healed
+    assert "foreground command" in healed
+
+
+def test_signature_match_preserves_negations_and_multiword_slugs(tmp_path: Path, monkeypatch):
+    inv_json = tmp_path / "active_invariants.json"
+    inv_txt = tmp_path / "active_invariants.txt"
+    payload = {
+        "schema_version": 3,
+        "active_invariants": [
+            {
+                "id": "terminal.command_not_found",
+                "status": "regressed",
+                "content": "terminal: command not found",
+            },
+            {
+                "id": "skill_view.not_found",
+                "status": "regressed",
+                "content": "skill_view: target not found",
+            },
+        ],
+    }
+    inv_json.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+    repo, _wt, mutation, verdict = _setup_promotion_worktree(
+        tmp_path, monkeypatch, cluster_id="c_file_missing"
+    )
+    mutation.rationale = "fix file not found"
+    cluster_term = FailureCluster(
+        cluster_id="c_file_missing",
+        tool="terminal",
+        failure_class="terminal.missing_path",
+        template="file not found: /tmp/foo",
+        occurrences=2,
+        recent_24h_occurrences=2,
+    )
+    mgr = GitPromotionManager(
+        repo, release_branch="main", invariants_json_path=inv_json, invariants_txt_path=inv_txt
+    )
+    receipt = mgr.promote_mutation(mutation, verdict, cluster=cluster_term)
+    assert receipt.distilled_prompt_invariants == []
+    by_id = {r["id"]: r for r in json.loads(inv_json.read_text())["active_invariants"]}
+    assert by_id["terminal.command_not_found"]["status"] == "regressed"
+    assert by_id["skill_view.not_found"]["status"] == "regressed"
+
+    # Also verify negation is never dropped on skill_view.not_found
+    wt2 = tmp_path / "wt_skill"
+    _git(repo, "worktree", "add", "-q", "-b", "cand_skill", str(wt2), "main")
+    (wt2 / "app.py").write_text("v = 3\n", encoding="utf-8")
+    mut2 = MutationProposal(
+        proposal_id="mut_skill",
+        cluster_id="c_yaml",
+        target_repo="repo",
+        target_files=["app.py"],
+        diff="+v = 3",
+        branch_name="cand_skill",
+        worktree_path=str(wt2),
+        rationale="found malformed yaml in skill",
+    )
+    cluster_skill = FailureCluster(
+        cluster_id="c_yaml",
+        tool="skill_view",
+        failure_class="skill_view.parse_err",
+        template="found malformed yaml in skill",
+        occurrences=2,
+        recent_24h_occurrences=2,
+    )
+    receipt2 = mgr.promote_mutation(mut2, verdict, cluster=cluster_skill)
+    assert receipt2.distilled_prompt_invariants == []
+    by_id2 = {r["id"]: r for r in json.loads(inv_json.read_text())["active_invariants"]}
+    assert by_id2["skill_view.not_found"]["status"] == "regressed"
+
+
+def test_signature_match_does_not_falsely_evict_unrelated_or_retired_invariants(tmp_path: Path, monkeypatch):
+    inv_json = tmp_path / "active_invariants.json"
+    inv_txt = tmp_path / "active_invariants.txt"
+    payload = {
+        "schema_version": 3,
+        "tokens_consumed": 80,
+        "included_count": 2,
+        "active_invariants": [
+            {
+                "id": "terminal.foreground_background",
+                "status": "regressed",
+                "content": "terminal: never end a foreground command with '&'.",
+            },
+            {
+                "id": "io",
+                "status": "regressed",
+                "content": "short id that must not substring-match 'remediation'.",
+            },
+            {
+                "id": "terminal.old_rule",
+                "status": "retired",
+                "content": "already retired rule should never be re-credited.",
+            },
+        ],
+        "invariants": {
+            "terminal.foreground_background": {"status": "regressed", "injectable": True},
+        },
+        "efficacy_tracker": {
+            "terminal.foreground_background": {"status": "regressed", "injectable": True},
+        },
+    }
+    inv_json.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+    repo, _wt, mutation, verdict = _setup_promotion_worktree(
+        tmp_path, monkeypatch, cluster_id="hashed_cluster_xyz"
+    )
+    mutation.rationale = "Autogenous remediation for cluster hashed_cluster_xyz (command failed with exit code <NUM>)"
+    cluster = FailureCluster(
+        cluster_id="hashed_cluster_xyz",
+        tool="terminal",
+        failure_class="terminal.generic_failure",
+        template="command failed with exit code <NUM>",
+        occurrences=3,
+        recent_24h_occurrences=3,
+    )
+    mgr = GitPromotionManager(
+        repo,
+        release_branch="main",
+        invariants_json_path=inv_json,
+        invariants_txt_path=inv_txt,
+    )
+    receipt = mgr.promote_mutation(mutation, verdict, cluster=cluster)
+    assert receipt.distilled_prompt_invariants == []
+    assert receipt.reclaimed_prompt_tokens == 0
+
+    after = json.loads(inv_json.read_text(encoding="utf-8"))
+    by_id = {r["id"]: r for r in after["active_invariants"]}
+    assert by_id["terminal.foreground_background"]["status"] == "regressed"
+    assert by_id["io"]["status"] == "regressed"
+    assert by_id["terminal.old_rule"]["status"] == "retired"
+    assert after["invariants"]["terminal.foreground_background"]["status"] == "regressed"
+
+
+def test_eviction_syncs_telarch_v3_invariants_and_efficacy_tracker_maps(tmp_path: Path, monkeypatch):
+    inv_json, inv_txt, _ = _write_live_like_invariants(tmp_path)
+    data = json.loads(inv_json.read_text(encoding="utf-8"))
+    data["invariants"] = {
+        "terminal.command_not_found": {
+            "id": "terminal.command_not_found",
+            "status": "regressed",
+            "injectable": True,
+            "distilled": None,
+        }
+    }
+    data["efficacy_tracker"] = {
+        "terminal.command_not_found": {
+            "status": "regressed",
+            "injectable": True,
+        }
+    }
+    inv_json.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+    repo, _wt, mutation, verdict = _setup_promotion_worktree(
+        tmp_path, monkeypatch, cluster_id="terminal.command_not_found"
+    )
+    mgr = GitPromotionManager(
+        repo,
+        release_branch="main",
+        invariants_json_path=inv_json,
+        invariants_txt_path=inv_txt,
+    )
+    receipt = mgr.promote_mutation(mutation, verdict)
+    updated = json.loads(inv_json.read_text(encoding="utf-8"))
+    assert updated["invariants"]["terminal.command_not_found"]["status"] == "graduated_to_code"
+    assert updated["invariants"]["terminal.command_not_found"]["injectable"] is False
+    assert updated["invariants"]["terminal.command_not_found"]["distilled"]["release_id"] == receipt.release_id
+    assert updated["efficacy_tracker"]["terminal.command_not_found"]["status"] == "graduated_to_code"
+    assert updated["efficacy_tracker"]["terminal.command_not_found"]["injectable"] is False
+
+
+
 def test_engine_end_to_end_evicts_matching_invariant_by_tool_and_signature(tmp_path: Path):
     inv_json, inv_txt, cmd_content = _write_live_like_invariants(tmp_path)
     repo = tmp_path / "repo"
