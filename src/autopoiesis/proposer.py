@@ -19,8 +19,21 @@ from autopoiesis.evaluator import DEFAULT_ENV_STRIP
 from autopoiesis.models import FailureCluster, MutationProposal
 from autopoiesis.mutation import MutationEngine
 
-# Files an untrusted mutation proposer is never permitted to edit (prevents harness gaming).
-_FORBIDDEN_BASENAMES = frozenset({"conftest.py", "pytest.ini", "pyproject.toml", "setup.cfg", "tox.ini"})
+# Files an untrusted mutation proposer is never permitted to edit (prevents harness gaming
+# and Python startup hijacking inside the worktree).
+_FORBIDDEN_BASENAMES = frozenset(
+    {
+        "conftest.py",
+        "pytest.ini",
+        "pyproject.toml",
+        "setup.cfg",
+        "tox.ini",
+        "sitecustomize.py",
+        "usercustomize.py",
+    }
+)
+_FORBIDDEN_SUFFIXES = (".pth",)
+_FORBIDDEN_SEGMENTS = frozenset({".github", ".git"})
 _FORBIDDEN_PREFIXES = (".github/", ".git/", "tests/autopoiesis_synthetic/")
 
 
@@ -47,12 +60,75 @@ def _diff_digest(diff_text: str) -> str:
     return hashlib.sha256((diff_text or "").strip().encode("utf-8")).hexdigest()
 
 
+def _normalize_rel_path(rel_path: str) -> str:
+    """Normalize a relative POSIX path without stripping leading dots from dotfiles."""
+    norm = rel_path.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm.lstrip("/")
+
+
 def _is_forbidden_mutation_path(rel_path: str) -> bool:
-    norm = rel_path.replace("\\", "/").lstrip("./")
-    name = Path(norm).name
-    if name in _FORBIDDEN_BASENAMES:
+    norm = _normalize_rel_path(rel_path)
+    if not norm:
+        return True
+    p = Path(norm)
+    if p.name in _FORBIDDEN_BASENAMES:
+        return True
+    if any(p.name.endswith(sfx) for sfx in _FORBIDDEN_SUFFIXES):
+        return True
+    if any(part in _FORBIDDEN_SEGMENTS for part in p.parts):
         return True
     return any(norm.startswith(prefix) for prefix in _FORBIDDEN_PREFIXES)
+
+
+def _git_head_state(wt: Path) -> Optional[Tuple[str, str]]:
+    """Return (HEAD commit SHA, symbolic branch name) or None if git state is unreadable."""
+    try:
+        head = subprocess.run(
+            ["git", "-C", str(wt), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        branch = subprocess.run(
+            ["git", "-C", str(wt), "rev-parse", "--abbrev-ref", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        if not head:
+            return None
+        return (head, branch)
+    except (subprocess.CalledProcessError, OSError):
+        return None
+
+
+def _parse_porcelain_z(raw_bytes: bytes) -> List[Tuple[str, str, Optional[str]]]:
+    """Parse `git status --porcelain -z -uall` into [(xy, path, orig_path_or_none)]."""
+    if not raw_bytes:
+        return []
+    tokens = raw_bytes.split(b"\x00")
+    entries: List[Tuple[str, str, Optional[str]]] = []
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        idx += 1
+        if not tok:
+            continue
+        rec = tok.decode("utf-8", errors="surrogateescape")
+        if len(rec) < 4:
+            continue
+        xy = rec[:2]
+        dest_path = _normalize_rel_path(rec[3:])
+        orig_path: Optional[str] = None
+        if "R" in xy or "C" in xy:
+            if idx < len(tokens):
+                orig_raw = tokens[idx].decode("utf-8", errors="surrogateescape")
+                idx += 1
+                orig_path = _normalize_rel_path(orig_raw)
+        entries.append((xy, dest_path, orig_path))
+    return entries
 
 
 def _build_command_env(
@@ -100,6 +176,9 @@ class ProposerMemory:
 
     def attempt_count(self, cluster_id: str) -> int:
         return len(self.all_attempts(cluster_id))
+
+    def is_promoted(self, cluster_id: str) -> bool:
+        return any(a.get("status") == "promoted" for a in self.all_attempts(cluster_id))
 
     def recent_rejections(self, cluster_id: str, limit: int = 5) -> List[Dict[str, Any]]:
         rejected = [
@@ -159,6 +238,19 @@ def _cluster_brief(cluster: FailureCluster) -> Dict[str, Any]:
     }
 
 
+def _snapshot_synth_dir(synth_dir: Path) -> Dict[Path, bytes]:
+    snap: Dict[Path, bytes] = {}
+    if not synth_dir.is_dir():
+        return snap
+    for p in synth_dir.glob("test_*.py"):
+        if not p.is_symlink() and p.is_file():
+            try:
+                snap[p.resolve()] = hashlib.sha256(p.read_bytes()).digest()
+            except OSError:
+                pass
+    return snap
+
+
 class CommandCurriculumGenerator(RedFirstCurriculumGenerator):
     """Synthesizes RED-first challenge tests by invoking a configured external command/agent."""
 
@@ -174,6 +266,7 @@ class CommandCurriculumGenerator(RedFirstCurriculumGenerator):
         self.timeout_seconds = timeout_seconds
         self.env_strip = env_strip
         self.env_passthrough = list(env_passthrough or [])
+        self.last_error: Optional[str] = None
 
     def generate_curriculum(
         self,
@@ -181,10 +274,23 @@ class CommandCurriculumGenerator(RedFirstCurriculumGenerator):
         mutation_diff: Optional[str],
         sandbox_path: Path,
     ) -> List[Path]:
+        self.last_error = None
         wt = Path(sandbox_path).resolve()
         synth_dir = wt / "tests" / "autopoiesis_synthetic"
         synth_dir.mkdir(parents=True, exist_ok=True)
         default_test_path = synth_dir / f"test_cluster_{cluster.cluster_id}.py"
+
+        head_before = _git_head_state(wt)
+        synth_before = _snapshot_synth_dir(synth_dir)
+
+        try:
+            cmd_tokens = _split_command(self.command)
+        except ValueError as exc:
+            self.last_error = f"invalid synthesizer_command: {exc}"
+            return []
+        if not cmd_tokens:
+            self.last_error = "empty synthesizer_command"
+            return []
 
         with tempfile.TemporaryDirectory(prefix="autopoiesis_synth_") as tmp_dir:
             tmp = Path(tmp_dir)
@@ -221,34 +327,82 @@ class CommandCurriculumGenerator(RedFirstCurriculumGenerator):
                     "AUTOPOIESIS_TARGET_TEST": str(default_test_path),
                 },
             )
-            res = subprocess.run(
-                _split_command(self.command),
-                cwd=str(wt),
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=self.timeout_seconds,
-            )
-            if res.returncode != 0:
+            try:
+                res = subprocess.run(
+                    cmd_tokens,
+                    cwd=str(wt),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=self.timeout_seconds,
+                )
+            except subprocess.TimeoutExpired:
+                self.last_error = f"synthesizer timed out after {self.timeout_seconds}s"
                 return []
+            except OSError as exc:
+                self.last_error = f"synthesizer execution error: {exc}"
+                return []
+
+            if res.returncode != 0:
+                self.last_error = f"synthesizer exited {res.returncode}"
+                return []
+
+            # Fail closed if the untrusted synthesizer committed or changed git HEAD/branch.
+            if head_before is not None:
+                head_after = _git_head_state(wt)
+                if head_after != head_before:
+                    self.last_error = "synthesizer mutated git HEAD or branch inside sandbox"
+                    return []
+                try:
+                    st_raw = subprocess.run(
+                        ["git", "-C", str(wt), "status", "--porcelain", "-z", "-uall"],
+                        capture_output=True,
+                        check=True,
+                    ).stdout
+                except (subprocess.CalledProcessError, OSError) as exc:
+                    self.last_error = f"synthesizer corrupted sandbox git status: {exc}"
+                    return []
+                for _xy, dest, orig in _parse_porcelain_z(st_raw):
+                    for touched in (dest, orig):
+                        if touched and not touched.startswith("tests/autopoiesis_synthetic/"):
+                            self.last_error = (
+                                f"synthesizer modified path outside tests/autopoiesis_synthetic/: {touched}"
+                            )
+                            return []
 
             candidates: List[Path] = []
             if output_path.is_file():
                 try:
                     out_data = json.loads(output_path.read_text(encoding="utf-8"))
-                    raw_paths = out_data.get("test_paths", []) if isinstance(out_data, dict) else []
-                    for rp in raw_paths:
-                        p = Path(rp)
-                        cand = (p if p.is_absolute() else (wt / p)).resolve()
-                        if cand.is_relative_to(wt) and cand.is_file():
-                            candidates.append(cand)
                 except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-                    pass
+                    out_data = None
+                if isinstance(out_data, dict):
+                    raw_paths = out_data.get("test_paths")
+                    if isinstance(raw_paths, list):
+                        for rp in raw_paths:
+                            if not isinstance(rp, str) or not rp.strip():
+                                continue
+                            p = Path(rp)
+                            raw_cand = p if p.is_absolute() else (wt / p)
+                            if raw_cand.is_symlink():
+                                continue
+                            cand = raw_cand.resolve()
+                            if cand.is_relative_to(synth_dir.resolve()) and cand.is_file():
+                                candidates.append(cand)
 
             if not candidates:
+                # Only pick up tests newly created or modified during THIS synthesis run.
                 for p in sorted(synth_dir.glob("test_*.py")):
+                    if p.is_symlink() or not p.is_file():
+                        continue
                     resolved = p.resolve()
-                    if resolved.is_relative_to(wt) and resolved.is_file():
+                    if not resolved.is_relative_to(wt):
+                        continue
+                    try:
+                        digest_now = hashlib.sha256(resolved.read_bytes()).digest()
+                    except OSError:
+                        continue
+                    if synth_before.get(resolved) != digest_now:
                         candidates.append(resolved)
 
             return candidates
@@ -282,31 +436,30 @@ class CommandMutationEngine(MutationEngine):
         synthetic_rel = set()
         for sp in protected_synthetic_tests:
             try:
-                synthetic_rel.add(Path(sp).resolve().relative_to(wt).as_posix())
+                synthetic_rel.add(
+                    _normalize_rel_path(Path(sp).resolve().relative_to(wt).as_posix())
+                )
             except ValueError:
                 pass
 
         st = subprocess.run(
-            ["git", "-C", str(wt), "status", "--porcelain", "-uall"],
+            ["git", "-C", str(wt), "status", "--porcelain", "-z", "-uall"],
             capture_output=True,
-            text=True,
             check=True,
         )
         allowed: List[str] = []
         untracked_allowed: List[str] = []
         forbidden: List[str] = []
 
-        for line in st.stdout.splitlines():
-            if len(line) < 4:
-                continue
-            xy = line[:2]
-            path_part = line[3:].strip()
-            if " -> " in path_part:
-                path_part = path_part.split(" -> ", 1)[1].strip()
-            rel = path_part.strip('"').replace("\\", "/")
+        for xy, rel, orig in _parse_porcelain_z(st.stdout):
+            # Reject renames/copies whose source OR destination touches a forbidden or protected path.
+            if orig is not None:
+                if orig in synthetic_rel or _is_forbidden_mutation_path(orig):
+                    forbidden.append(orig)
+                    continue
 
             # Synthetic tests generated BEFORE the proposer ran appear as untracked (`??`);
-            # ignore unchanged synthetic test files, but reject if a tracked/synthetic test was tampered.
+            # ignore unchanged synthetic test files, but reject if staged/modified/renamed.
             if rel in synthetic_rel:
                 if xy != "??":
                     forbidden.append(rel)
@@ -314,6 +467,19 @@ class CommandMutationEngine(MutationEngine):
 
             if _is_forbidden_mutation_path(rel):
                 forbidden.append(rel)
+                continue
+
+            full = wt / rel
+            if full.is_symlink():
+                forbidden.append(f"{rel} (symlink)")
+                continue
+            try:
+                resolved_full = full.resolve()
+            except OSError:
+                forbidden.append(rel)
+                continue
+            if not resolved_full.is_relative_to(wt):
+                forbidden.append(f"{rel} (escapes sandbox)")
                 continue
 
             allowed.append(rel)
@@ -330,6 +496,7 @@ class CommandMutationEngine(MutationEngine):
                 ["git", "-C", str(wt), "diff", "HEAD", "--", *tracked_allowed],
                 capture_output=True,
                 text=True,
+                errors="replace",
                 check=True,
             )
             if diff_res.stdout:
@@ -337,16 +504,19 @@ class CommandMutationEngine(MutationEngine):
 
         for rel in untracked_allowed:
             full = wt / rel
-            if full.is_file():
-                try:
-                    lines = full.read_text(encoding="utf-8").splitlines(keepends=True)
-                    udiff = "".join(
-                        difflib.unified_diff([], lines, fromfile="/dev/null", tofile=f"b/{rel}")
-                    )
-                    if udiff:
-                        diff_parts.append(udiff)
-                except (OSError, UnicodeDecodeError):
-                    pass
+            if full.is_symlink() or not full.is_file():
+                continue
+            try:
+                raw_bytes = full.read_bytes()
+                text = raw_bytes.decode("utf-8", errors="replace")
+                lines = text.splitlines(keepends=True)
+                udiff = "".join(
+                    difflib.unified_diff([], lines, fromfile="/dev/null", tofile=f"b/{rel}")
+                )
+                if udiff:
+                    diff_parts.append(udiff)
+            except OSError:
+                pass
 
         return (allowed, forbidden, "\n".join(diff_parts))
 
@@ -361,10 +531,24 @@ class CommandMutationEngine(MutationEngine):
         wt = Path(sandbox_path).resolve()
         synth_list = [Path(p).resolve() for p in (synthetic_tests or [])]
 
+        head_before = _git_head_state(wt)
+        if head_before is None:
+            self.last_error = "sandbox worktree has unreadable git HEAD before mutation"
+            return None
+
+        try:
+            cmd_tokens = _split_command(self.command)
+        except ValueError as exc:
+            self.last_error = f"invalid proposer_command: {exc}"
+            return None
+        if not cmd_tokens:
+            self.last_error = "empty proposer_command"
+            return None
+
         # Snapshot synthetic test hashes before invoking the untrusted proposer so tampering is caught.
         synth_hashes_before: Dict[Path, bytes] = {}
         for sp in synth_list:
-            if sp.is_file():
+            if not sp.is_symlink() and sp.is_file():
                 synth_hashes_before[sp] = hashlib.sha256(sp.read_bytes()).digest()
 
         with tempfile.TemporaryDirectory(prefix="autopoiesis_prop_") as tmp_dir:
@@ -390,7 +574,8 @@ class CommandMutationEngine(MutationEngine):
                 )
             prompt_lines.append(
                 "Edit only production code (and normal unit tests if needed). "
-                "Do NOT modify synthetic challenge tests, conftest.py, pyproject.toml, or pytest config."
+                "Do NOT run git commit, and do NOT modify synthetic challenge tests, "
+                "conftest.py, pyproject.toml, sitecustomize.py, or pytest config."
             )
 
             brief = {
@@ -416,7 +601,7 @@ class CommandMutationEngine(MutationEngine):
             )
             try:
                 res = subprocess.run(
-                    _split_command(self.command),
+                    cmd_tokens,
                     cwd=str(wt),
                     env=env,
                     capture_output=True,
@@ -434,15 +619,38 @@ class CommandMutationEngine(MutationEngine):
                 self.last_error = f"proposer exited {res.returncode}"
                 return None
 
-        # Verify the untrusted proposer did not alter or delete the synthetic challenge tests.
+        # Verify the untrusted proposer did not commit, switch branches, or corrupt .git.
+        head_after = _git_head_state(wt)
+        if head_after != head_before:
+            self.last_error = (
+                "proposer mutated git HEAD or branch inside sandbox (commits are prohibited)"
+            )
+            return None
+
+        # Verify the untrusted proposer did not alter, symlink, or delete the synthetic challenge tests.
         for sp, digest_before in synth_hashes_before.items():
-            if not sp.is_file() or hashlib.sha256(sp.read_bytes()).digest() != digest_before:
+            if sp.is_symlink() or not sp.is_file():
+                self.last_error = f"proposer tampered with synthetic challenge test: {sp.name}"
+                return None
+            try:
+                digest_now = hashlib.sha256(sp.read_bytes()).digest()
+            except OSError:
+                self.last_error = f"proposer tampered with synthetic challenge test: {sp.name}"
+                return None
+            if digest_now != digest_before:
                 self.last_error = f"proposer tampered with synthetic challenge test: {sp.name}"
                 return None
 
-        allowed, forbidden, diff_text = self._collect_worktree_changes(wt, synth_list)
+        try:
+            allowed, forbidden, diff_text = self._collect_worktree_changes(wt, synth_list)
+        except (subprocess.CalledProcessError, OSError) as exc:
+            self.last_error = f"failed inspecting sandbox git state: {exc}"
+            return None
+
         if forbidden:
-            self.last_error = f"proposer modified forbidden harness/config files: {', '.join(sorted(forbidden))}"
+            self.last_error = (
+                f"proposer modified forbidden harness/config files: {', '.join(sorted(forbidden))}"
+            )
             return None
         if not allowed or not diff_text.strip():
             self.last_error = "proposer produced no code changes"

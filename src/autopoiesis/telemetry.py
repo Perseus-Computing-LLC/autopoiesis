@@ -202,8 +202,17 @@ class ArgusTelemetrySource(TelemetrySource):
                     if not isinstance(payload, dict):
                         continue
                     exit_code = _coerce_int(payload.get("exit_code"))
+                    raw_is_err = payload.get("is_error")
+                    if isinstance(raw_is_err, bool):
+                        flag_err = raw_is_err
+                    elif isinstance(raw_is_err, (int, float)):
+                        flag_err = raw_is_err != 0
+                    elif isinstance(raw_is_err, str):
+                        flag_err = raw_is_err.strip().lower() in ("true", "1", "yes")
+                    else:
+                        flag_err = False
                     is_err = (
-                        bool(payload.get("is_error"))
+                        flag_err
                         or payload.get("status") == "error"
                         or (exit_code is not None and exit_code != 0)
                     )
@@ -257,18 +266,18 @@ class ClusterEngine:
         s = re.sub(r"\b\d+(\.\d+)?(MB|GB|KB|bytes|B)\b", "<MEM>", s)
         # Replace IP addresses
         s = re.sub(r"\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}(:\d+)?\b", "<IP>", s)
-        # Replace integers
-        s = re.sub(r"\b\d+\b", "<N>", s)
-        # Replace quoted paths / strings
-        s = re.sub(r"'[^']*'", "'<S>'", s)
-        s = re.sub(r'"[^"]*"', '"<S>"', s)
-        # Replace specific dynamic tokens
+        # Normalize shell command-not-found before generic integer replacement
         s = re.sub(r"(command not found:\s*)\S+", r"\1<CMD>", s)
         s = re.sub(
             r"\b(?:sh|bash|zsh):\s*(?:line\s+\d+:\s*|\d+:\s*)?\S+:\s*command not found",
             "sh: <CMD>: command not found",
             s,
         )
+        # Replace integers
+        s = re.sub(r"\b\d+\b", "<N>", s)
+        # Replace quoted paths / strings
+        s = re.sub(r"'[^']*'", "'<S>'", s)
+        s = re.sub(r'"[^"]*"', '"<S>"', s)
         s = re.sub(r"(No such file or directory:\s*)\S+", r"\1<PATH>", s)
         return s[:200]
 

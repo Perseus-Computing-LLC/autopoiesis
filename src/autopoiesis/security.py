@@ -9,11 +9,13 @@ import shlex
 import stat
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 ARGUS_SRC_ENV = "AUTOPOIESIS_ARGUS_SRC"
 _GENESIS_PREV_HASH = "0" * 64
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 # High-confidence credential patterns scanned on added diff lines and newly created target files.
 # Findings emit ONLY rule name, source, and line number — never the matched secret value.
@@ -22,17 +24,17 @@ _SECRET_RULES: List[Tuple[str, re.Pattern[str]]] = [
         "private_key",
         re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----"),
     ),
-    ("aws_access_key", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
+    ("aws_access_key", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b", re.ASCII)),
     (
         "github_token",
-        re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b"),
+        re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b", re.ASCII),
     ),
     (
         "provider_api_key",
-        re.compile(r"\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}\b"),
+        re.compile(r"\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}\b", re.ASCII),
     ),
-    ("slack_token", re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{10,}\b")),
-    ("google_api_key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
+    ("slack_token", re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{10,}\b", re.ASCII)),
+    ("google_api_key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b", re.ASCII)),
 ]
 
 _ASSIGNMENT_RE = re.compile(
@@ -56,6 +58,13 @@ _PLACEHOLDER_MARKERS = (
     "not-a-secret",
     "not_a_secret",
 )
+
+
+def _normalize_rel_path(rel_path: str) -> str:
+    norm = rel_path.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm.lstrip("/")
 
 
 def _is_placeholder(value: str) -> bool:
@@ -82,7 +91,7 @@ def scan_diff_for_secrets(
     worktree: Optional[Path] = None,
     target_files: Optional[List[str]] = None,
 ) -> List[Dict[str, Any]]:
-    """Scan added diff lines (and untracked target files) for hardcoded credentials.
+    """Scan added diff lines (and untracked/binary target files) for hardcoded credentials.
 
     Returns a list of sanitized findings `{rule, source, line}` containing no secret material.
     """
@@ -90,41 +99,72 @@ def scan_diff_for_secrets(
     files_in_diff: set[str] = set()
     current_source = "diff"
     line_num = 0
+    in_hunk = False
+    expect_plus_header = False
 
     for raw_line in (diff_text or "").splitlines():
-        if raw_line.startswith("+++ "):
+        if raw_line.startswith("diff --git "):
+            in_hunk = False
+            expect_plus_header = False
+            current_source = "diff"
+            line_num = 0
+            continue
+        if not in_hunk and raw_line.startswith("--- "):
+            expect_plus_header = True
+            continue
+        if (not in_hunk or expect_plus_header) and raw_line.startswith("+++ "):
             header = raw_line[4:].strip()
             if header.startswith("b/"):
                 header = header[2:]
-            current_source = header
-            files_in_diff.add(header)
+            current_source = _normalize_rel_path(header) or "diff"
+            files_in_diff.add(current_source)
             line_num = 0
+            in_hunk = False
+            expect_plus_header = False
             continue
         if raw_line.startswith("@@ "):
             m = re.search(r"\+(\d+)", raw_line)
             if m:
                 line_num = int(m.group(1)) - 1
+            in_hunk = True
+            expect_plus_header = False
             continue
-        if raw_line.startswith("+") and not raw_line.startswith("+++"):
-            line_num += 1
-            findings.extend(_scan_line(raw_line[1:], current_source, max(line_num, 1)))
-        elif not raw_line.startswith("-"):
-            line_num += 1
+        if in_hunk:
+            if raw_line.startswith("+"):
+                line_num += 1
+                findings.extend(_scan_line(raw_line[1:], current_source, max(line_num, 1)))
+            elif raw_line.startswith(" "):
+                line_num += 1
+            elif raw_line.startswith("-"):
+                continue
+            elif raw_line.startswith("\\"):
+                continue
+            else:
+                in_hunk = False
 
-    # Also scan newly created target files that may not appear in `git diff` (untracked files)
+    # Also scan newly created/untracked/binary target files on disk.
     if worktree is not None and target_files:
         wt_resolved = Path(worktree).resolve()
         for rel in target_files:
-            rel_norm = rel.lstrip("./")
-            if rel_norm in files_in_diff:
-                continue
-            cand = (wt_resolved / rel).resolve()
-            if not cand.is_relative_to(wt_resolved) or not cand.is_file():
+            rel_norm = _normalize_rel_path(rel)
+            raw_cand = wt_resolved / rel
+            if raw_cand.is_symlink():
+                findings.append({"rule": "symlink_escape", "source": rel_norm, "line": 0})
                 continue
             try:
-                text = cand.read_text(encoding="utf-8")
-            except (OSError, UnicodeDecodeError):
+                cand = raw_cand.resolve()
+            except OSError:
                 continue
+            if not cand.is_relative_to(wt_resolved):
+                findings.append({"rule": "sandbox_path_escape", "source": rel_norm, "line": 0})
+                continue
+            if rel_norm in files_in_diff or not cand.is_file():
+                continue
+            try:
+                raw_bytes = cand.read_bytes()
+            except OSError:
+                continue
+            text = raw_bytes.decode("utf-8", errors="replace")
             for idx, line in enumerate(text.splitlines(), start=1):
                 findings.extend(_scan_line(line, rel_norm, idx))
 
@@ -138,14 +178,21 @@ def run_outbound_gate(
     env: Dict[str, str],
     timeout_seconds: int = 60,
 ) -> Tuple[bool, Optional[str]]:
-    """Execute a configured external outbound privacy/secret gate on candidate target files."""
+    """Execute a configured external outbound privacy/secret gate on candidate target files.
+
+    Runs from a neutral temporary cwd with PYTHONPATH stripped and PYTHONNOUSERSITE=1 so
+    untrusted files in the sandbox worktree (e.g. sitecustomize.py) cannot hijack the gate.
+    """
     if not outbound_gate_cmd or not outbound_gate_cmd.strip():
         return (True, None)
 
     wt_resolved = Path(worktree).resolve()
     paths_to_scan: List[str] = []
     for rel in target_files:
-        cand = (wt_resolved / rel).resolve()
+        raw_cand = wt_resolved / rel
+        if raw_cand.is_symlink():
+            return (False, f"target file is a symlink: {rel}")
+        cand = raw_cand.resolve()
         if not cand.is_relative_to(wt_resolved):
             return (False, f"target file escapes sandbox worktree: {rel}")
         if cand.is_file():
@@ -161,15 +208,23 @@ def run_outbound_gate(
     if not cmd_tokens:
         return (True, None)
 
+    # Isolate the external gate from the untrusted worktree's import search path and cwd.
+    gate_env = dict(env)
+    gate_env.pop("PYTHONPATH", None)
+    gate_env.pop("PYTHONSTARTUP", None)
+    gate_env["PYTHONNOUSERSITE"] = "1"
+    gate_env["PYTHONDONTWRITEBYTECODE"] = "1"
+
     try:
-        res = subprocess.run(
-            [*cmd_tokens, *paths_to_scan],
-            cwd=str(wt_resolved),
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=timeout_seconds,
-        )
+        with tempfile.TemporaryDirectory(prefix="autopoiesis_gate_") as neutral_cwd:
+            res = subprocess.run(
+                [*cmd_tokens, *paths_to_scan],
+                cwd=neutral_cwd,
+                env=gate_env,
+                capture_output=True,
+                text=True,
+                timeout=timeout_seconds,
+            )
     except subprocess.TimeoutExpired:
         return (False, f"outbound gate timed out after {timeout_seconds}s")
     except OSError as exc:
@@ -180,22 +235,26 @@ def run_outbound_gate(
     return (True, None)
 
 
-def _try_import_argus(argus_src: Optional[Path] = None) -> bool:
+def _try_import_argus(argus_src: Optional[Path] = None) -> Tuple[bool, Optional[str]]:
+    """Attempt to import argus_ledger; return (ok, explicit_config_error_or_none)."""
+    explicit_src = argus_src if argus_src is not None else os.environ.get(ARGUS_SRC_ENV)
+    if explicit_src is not None:
+        src_path = Path(explicit_src)
+        if not src_path.is_dir():
+            return (False, f"configured argus_src directory does not exist: {src_path}")
+        if str(src_path) not in sys.path:
+            sys.path.insert(0, str(src_path))
+        try:
+            import argus_ledger  # type: ignore  # noqa: F401
+            return (True, None)
+        except ImportError as exc:
+            return (False, f"configured argus_src could not import argus_ledger: {exc}")
+
     try:
         import argus_ledger  # type: ignore  # noqa: F401
-        return True
+        return (True, None)
     except ImportError:
-        pass
-    src = argus_src or os.environ.get(ARGUS_SRC_ENV)
-    if not src or not Path(src).is_dir():
-        return False
-    if str(src) not in sys.path:
-        sys.path.insert(0, str(src))
-    try:
-        import argus_ledger  # type: ignore  # noqa: F401
-        return True
-    except ImportError:
-        return False
+        return (False, None)
 
 
 def _verify_structural_jsonl_chain(ledger_path: Path) -> Dict[str, Any]:
@@ -230,7 +289,8 @@ def _verify_structural_jsonl_chain(ledger_path: Path) -> Dict[str, Any]:
                         "error_detail": f"non-object record at sequence {expected_seq}",
                     }
                 seq = rec.get("sequence")
-                if seq != expected_seq:
+                # Reject booleans (isinstance(True, int) is True in Python).
+                if type(seq) is not int or seq != expected_seq:
                     return {
                         "valid": False,
                         "verifier": "structural_jsonl",
@@ -240,16 +300,16 @@ def _verify_structural_jsonl_chain(ledger_path: Path) -> Dict[str, Any]:
                     }
                 prev_hash = rec.get("prev_hash")
                 event_hash = rec.get("event_hash")
-                if not isinstance(event_hash, str) or not event_hash:
+                if not isinstance(event_hash, str) or not _HEX64_RE.match(event_hash):
                     return {
                         "valid": False,
                         "verifier": "structural_jsonl",
                         "total_events": total,
                         "first_broken_sequence": expected_seq,
-                        "error_detail": f"missing event_hash at sequence {expected_seq}",
+                        "error_detail": f"invalid event_hash at sequence {expected_seq}",
                     }
                 if expected_prev is None:
-                    if prev_hash not in (_GENESIS_PREV_HASH, "genesis", ""):
+                    if not isinstance(prev_hash, str) or prev_hash != _GENESIS_PREV_HASH:
                         return {
                             "valid": False,
                             "verifier": "structural_jsonl",
@@ -277,6 +337,15 @@ def _verify_structural_jsonl_chain(ledger_path: Path) -> Dict[str, Any]:
             "total_events": total,
             "first_broken_sequence": expected_seq,
             "error_detail": f"failed reading ledger: {exc}",
+        }
+
+    if total == 0:
+        return {
+            "valid": False,
+            "verifier": "structural_jsonl",
+            "total_events": 0,
+            "first_broken_sequence": None,
+            "error_detail": "audit ledger is empty (0 events); cannot verify chain continuity",
         }
 
     return {
@@ -312,16 +381,43 @@ def verify_audit_chain(
             "first_broken_sequence": None,
             "error_detail": f"ledger path is not a regular file: {lp}",
         }
+    if st.st_size == 0:
+        return {
+            "valid": False,
+            "verifier": "preflight",
+            "total_events": 0,
+            "first_broken_sequence": None,
+            "error_detail": "audit ledger is empty (0 bytes); cannot verify chain continuity",
+        }
 
-    if _try_import_argus(argus_src):
+    argus_ok, argus_err = _try_import_argus(argus_src)
+    if argus_err is not None:
+        return {
+            "valid": False,
+            "verifier": "argus_ledger",
+            "total_events": 0,
+            "first_broken_sequence": None,
+            "error_detail": argus_err,
+        }
+
+    if argus_ok:
         try:
             from argus_ledger.ledger import AppendOnlyLedger  # type: ignore
 
             rep = AppendOnlyLedger(str(lp)).verify_chain()
+            total_events = int(getattr(rep, "total_events", 0))
+            if total_events == 0:
+                return {
+                    "valid": False,
+                    "verifier": getattr(rep, "verifier", "argus_ledger"),
+                    "total_events": 0,
+                    "first_broken_sequence": None,
+                    "error_detail": "audit ledger is empty (0 events); cannot verify chain continuity",
+                }
             return {
                 "valid": bool(rep.valid),
                 "verifier": getattr(rep, "verifier", "argus_ledger"),
-                "total_events": int(getattr(rep, "total_events", 0)),
+                "total_events": total_events,
                 "first_broken_sequence": getattr(rep, "first_broken_sequence", None),
                 "error_detail": getattr(rep, "error_detail", None),
             }

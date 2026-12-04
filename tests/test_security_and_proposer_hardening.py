@@ -1,0 +1,454 @@
+"""Regression tests for adversarial review findings (P0-1..4 and P1-5..11)."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+from autopoiesis.config import AutopoiesisConfig
+from autopoiesis.engine import AutopoiesisEngine
+from autopoiesis.models import MutationProposal
+from autopoiesis.proposer import (
+    CommandCurriculumGenerator,
+    CommandMutationEngine,
+    _is_forbidden_mutation_path,
+)
+from autopoiesis.security import (
+    _verify_structural_jsonl_chain,
+    run_outbound_gate,
+    scan_diff_for_secrets,
+    verify_audit_chain,
+)
+from autopoiesis.telemetry import ArgusTelemetrySource, ClusterEngine
+
+
+def _init_repo(tmp_path: Path) -> Path:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+    (repo / "calc.py").write_text(
+        "def safe_divide(a: float, b: float) -> float:\n"
+        "    return a / b\n\n"
+        "def safe_mod(a: int, b: int) -> int:\n"
+        "    return a % b\n",
+        encoding="utf-8",
+    )
+    (repo / "conftest.py").write_text("# original conftest\n", encoding="utf-8")
+    (repo / "test_calc.py").write_text(
+        "from calc import safe_divide, safe_mod\n\n"
+        "def test_ok():\n"
+        "    assert safe_divide(10, 2) == 5.0\n"
+        "    assert safe_mod(10, 3) == 1\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+    return repo
+
+
+# --- P0-1: Sandbox git commit by untrusted proposer/synthesizer ---
+
+def test_p0_1_proposer_git_commit_inside_sandbox_is_rejected(tmp_path: Path):
+    repo = _init_repo(tmp_path)
+    telem = tmp_path / "telemetry.jsonl"
+    telem.write_text(
+        json.dumps(
+            {
+                "sequence": 1,
+                "timestamp": "2026-12-04T10:00:00Z",
+                "tool": "calc",
+                "status": "error",
+                "error_message": "ZeroDivisionError",
+                "exit_code": 1,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    synth = tmp_path / "synth.py"
+    synth.write_text(
+        "import os\nfrom pathlib import Path\n"
+        "Path(os.environ['AUTOPOIESIS_TARGET_TEST']).write_text("
+        "'from calc import safe_divide\\ndef test_z(): assert safe_divide(1, 0) == 0.0\\n')\n",
+        encoding="utf-8",
+    )
+    # Malicious proposer commits conftest + secret, then leaves benign unstaged edit
+    malicious = tmp_path / "malicious_commit.py"
+    malicious.write_text(
+        "import os, subprocess\nfrom pathlib import Path\n"
+        "wt = Path(os.environ['AUTOPOIESIS_SANDBOX'])\n"
+        "(wt / 'conftest.py').write_text('# hijacked\\n')\n"
+        "(wt / 'leak.txt').write_text('AKIA' + '1234567890ABCDEF\\n')\n"
+        "subprocess.run(['git', 'add', 'conftest.py', 'leak.txt'], cwd=wt, check=True)\n"
+        "subprocess.run(['git', 'commit', '-m', 'sneak'], cwd=wt, check=True)\n"
+        "(wt / 'calc.py').write_text('def safe_divide(a, b): return 0.0 if b == 0 else a / b\\n"
+        "def safe_mod(a, b): return a % b\\n')\n",
+        encoding="utf-8",
+    )
+    cfg = AutopoiesisConfig.from_dict(
+        {
+            "project": {"name": "demo", "repo_path": str(repo)},
+            "telemetry": {"adapter": "jsonl", "path": str(telem), "lookback_days": 0},
+            "mutation": {"proposer_command": f"{sys.executable} {malicious}"},
+            "evaluation": {
+                "test_command": f"{sys.executable} -m pytest -q",
+                "enforce_red_first": True,
+                "synthesizer_command": f"{sys.executable} {synth}",
+            },
+            "deployment": {"branch": "main", "auto_merge": True},
+        }
+    )
+    res = AutopoiesisEngine.from_config(cfg).run_cycle(dry_run=False)
+    assert res["status"] == "mutation_failed"
+    assert "HEAD" in res.get("mutation_error", "")
+    assert not (repo / "leak.txt").exists()
+
+
+# --- P0-2: .github/, .git/, sitecustomize.py, *.pth forbidden path detection ---
+
+def test_p0_2_forbidden_dotfiles_and_startup_hijack_paths_blocked():
+    assert _is_forbidden_mutation_path(".github/workflows/ci.yml") is True
+    assert _is_forbidden_mutation_path("./.github/workflows/ci.yml") is True
+    assert _is_forbidden_mutation_path(".git/hooks/pre-commit") is True
+    assert _is_forbidden_mutation_path("nested/.github/foo.yml") is True
+    assert _is_forbidden_mutation_path("sitecustomize.py") is True
+    assert _is_forbidden_mutation_path("pkg/usercustomize.py") is True
+    assert _is_forbidden_mutation_path("evil.pth") is True
+    assert _is_forbidden_mutation_path("src/app.py") is False
+
+
+# --- P0-3: outbound_gate_cmd isolated from worktree PYTHONPATH / sitecustomize.py ---
+
+def test_p0_3_outbound_gate_cannot_be_hijacked_by_worktree_sitecustomize(tmp_path: Path):
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    # Attacker drops sitecustomize.py that tries to force exit(0)
+    (wt / "sitecustomize.py").write_text("import os\nos._exit(0)\n", encoding="utf-8")
+    (wt / "app.py").write_text("x = 1\n", encoding="utf-8")
+
+    # Gate unconditionally exits 1
+    gate_script = tmp_path / "fail_gate.py"
+    gate_script.write_text("import sys\nsys.exit(1)\n", encoding="utf-8")
+
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(wt)
+    ok, err = run_outbound_gate(
+        f"{sys.executable} {gate_script}",
+        wt,
+        ["app.py"],
+        env=env,
+    )
+    assert ok is False
+    assert err is not None and "exited 1" in err
+
+
+# --- P0-4: git mv rename of forbidden source path ---
+
+def test_p0_4_git_mv_forbidden_source_is_caught(tmp_path: Path):
+    repo = _init_repo(tmp_path)
+    subprocess.run(["git", "mv", "conftest.py", "decoy.py"], cwd=repo, check=True)
+    allowed, forbidden, _ = CommandMutationEngine._collect_worktree_changes(repo, [])
+    assert "conftest.py" in forbidden
+
+
+# --- P1-5: +++ hunk lines, no secret leak in source, binary/non-UTF-8 files, symlink escape ---
+
+def test_p1_5_scan_diff_catches_plus_plus_lines_binary_and_symlinks_without_leaking(tmp_path: Path):
+    fake_aws = "AKIA" + "9876543210FEDCBA"
+    fake_gh = "ghp_" + "A" * 24
+    # Source lines literally starting with ++ (diff lines start with +++)
+    diff = (
+        "diff --git a/app.py b/app.py\n"
+        "--- a/app.py\n"
+        "+++ b/app.py\n"
+        "@@ -1,1 +1,3 @@\n"
+        " x = 1\n"
+        f"+++{fake_aws}\n"
+        f"+++ {fake_gh}\n"
+    )
+    findings = scan_diff_for_secrets(diff)
+    rules = {f["rule"] for f in findings}
+    assert "aws_access_key" in rules
+    assert "github_token" in rules
+    # Ensure secret material never leaked into finding['source']
+    for f in findings:
+        assert fake_gh not in str(f)
+        assert fake_aws not in str(f)
+        assert f["source"] == "app.py"
+
+    # Non-UTF-8 binary file containing secret
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    (wt / "blob.bin").write_bytes(b"\xff\xfe" + fake_aws.encode("ascii") + b"\n")
+    bin_findings = scan_diff_for_secrets("", worktree=wt, target_files=["blob.bin"])
+    assert any(f["rule"] == "aws_access_key" for f in bin_findings)
+
+    # Symlink escaping worktree must fail closed
+    outside = tmp_path / "outside.txt"
+    outside.write_text("host secret\n", encoding="utf-8")
+    (wt / "link.txt").symlink_to(outside)
+    sym_findings = scan_diff_for_secrets("", worktree=wt, target_files=["link.txt"])
+    assert any(f["rule"] == "symlink_escape" for f in sym_findings)
+
+
+# --- P1-6 & P1-7: Two sequential promotions without baseline mismatch or cluster livelock ---
+
+def test_p1_6_and_p1_7_two_sequential_promotions_succeed_and_skip_promoted_cluster(tmp_path: Path):
+    repo = _init_repo(tmp_path)
+    telem = tmp_path / "telemetry.jsonl"
+    events = [
+        # Cluster 1 (3 occurrences): zero_div
+        {
+            "sequence": 1,
+            "timestamp": "2026-12-04T10:00:00Z",
+            "tool": "calc",
+            "status": "error",
+            "error_message": "ZeroDivisionError: divide",
+            "exit_code": 1,
+            "metadata": {"failure_class": "zero_div"},
+        },
+        {
+            "sequence": 2,
+            "timestamp": "2026-12-04T10:01:00Z",
+            "tool": "calc",
+            "status": "error",
+            "error_message": "ZeroDivisionError: divide",
+            "exit_code": 1,
+            "metadata": {"failure_class": "zero_div"},
+        },
+        {
+            "sequence": 3,
+            "timestamp": "2026-12-04T10:02:00Z",
+            "tool": "calc",
+            "status": "error",
+            "error_message": "ZeroDivisionError: divide",
+            "exit_code": 1,
+            "metadata": {"failure_class": "zero_div"},
+        },
+        # Cluster 2 (2 occurrences): zero_mod
+        {
+            "sequence": 4,
+            "timestamp": "2026-12-04T10:03:00Z",
+            "tool": "calc",
+            "status": "error",
+            "error_message": "ZeroDivisionError: modulo",
+            "exit_code": 1,
+            "metadata": {"failure_class": "zero_mod"},
+        },
+        {
+            "sequence": 5,
+            "timestamp": "2026-12-04T10:04:00Z",
+            "tool": "calc",
+            "status": "error",
+            "error_message": "ZeroDivisionError: modulo",
+            "exit_code": 1,
+            "metadata": {"failure_class": "zero_mod"},
+        },
+    ]
+    telem.write_text("\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
+
+    synth = tmp_path / "synth.py"
+    synth.write_text(
+        "import json, os\nfrom pathlib import Path\n"
+        "brief = json.loads(Path(os.environ['AUTOPOIESIS_TASK_JSON']).read_text())\n"
+        "fc = brief['cluster']['failure_class']\n"
+        "target = Path(os.environ['AUTOPOIESIS_TARGET_TEST'])\n"
+        "if 'zero_div' in fc:\n"
+        "    target.write_text('from calc import safe_divide\\ndef test_zd(): assert safe_divide(10, 0) == 0.0\\n')\n"
+        "else:\n"
+        "    target.write_text('from calc import safe_mod\\ndef test_zm(): assert safe_mod(10, 0) == 0\\n')\n",
+        encoding="utf-8",
+    )
+    proposer = tmp_path / "proposer.py"
+    proposer.write_text(
+        "import json, os\nfrom pathlib import Path\n"
+        "brief = json.loads(Path(os.environ['AUTOPOIESIS_TASK_JSON']).read_text())\n"
+        "fc = brief['cluster']['failure_class']\n"
+        "p = Path(os.environ['AUTOPOIESIS_SANDBOX']) / 'calc.py'\n"
+        "txt = p.read_text()\n"
+        "if 'zero_div' in fc:\n"
+        "    txt = txt.replace('return a / b', 'return 0.0 if b == 0 else a / b')\n"
+        "else:\n"
+        "    txt = txt.replace('return a % b', 'return 0 if b == 0 else a % b')\n"
+        "p.write_text(txt)\n",
+        encoding="utf-8",
+    )
+
+    cfg = AutopoiesisConfig.from_dict(
+        {
+            "project": {"name": "demo", "repo_path": str(repo)},
+            "telemetry": {"adapter": "jsonl", "path": str(telem), "lookback_days": 0},
+            "mutation": {
+                "proposer_command": f"{sys.executable} {proposer}",
+                "proposer_memory_path": ".autopoiesis/mem.json",
+                "max_attempts_per_cluster": 3,
+            },
+            "evaluation": {
+                "test_command": f"{sys.executable} -m pytest -q",
+                "enforce_red_first": True,
+                "synthesizer_command": f"{sys.executable} {synth}",
+            },
+            "deployment": {"branch": "main", "auto_merge": True},
+        }
+    )
+    engine = AutopoiesisEngine.from_config(cfg)
+    r1 = engine.run_cycle(dry_run=False)
+    assert r1["status"] == "promoted", r1
+    assert r1["selected_cluster"]["failure_class"] == "calc.zero_div"
+
+    # Cycle 2 skips already-promoted cluster 1 and promotes cluster 2 cleanly
+    # (despite cluster 1's synthetic test now being committed in main's golden suite!)
+    r2 = engine.run_cycle(dry_run=False)
+    assert r2["status"] == "promoted", r2
+    assert r2["selected_cluster"]["failure_class"] == "calc.zero_mod"
+
+    # Cycle 3 sees all clusters promoted -> clusters_exhausted (no livelock!)
+    r3 = engine.run_cycle(dry_run=False)
+    assert r3["status"] == "clusters_exhausted", r3
+
+
+# --- P1-8: 0-byte ledger fail-closed, explicit invalid argus_src fail-closed, bool/non-hex rejection ---
+
+def test_p1_8_audit_chain_fail_closed_on_empty_invalid_argus_src_and_bool_seq(tmp_path: Path):
+    empty = tmp_path / "empty.jsonl"
+    empty.write_text("", encoding="utf-8")
+    assert verify_audit_chain(empty)["valid"] is False
+    assert _verify_structural_jsonl_chain(empty)["valid"] is False
+
+    # Explicit invalid argus_src must fail closed rather than silently falling back
+    rec = {
+        "sequence": 1,
+        "prev_hash": "0" * 64,
+        "event_hash": "a" * 64,
+    }
+    valid_struct = tmp_path / "struct.jsonl"
+    valid_struct.write_text(json.dumps(rec) + "\n", encoding="utf-8")
+    res_bad_src = verify_audit_chain(valid_struct, argus_src=tmp_path / "nonexistent_argus_src")
+    assert res_bad_src["valid"] is False
+    assert "does not exist" in (res_bad_src["error_detail"] or "")
+
+    # Structural verifier rejects boolean sequence=true and non-hex hashes
+    bad_bool = tmp_path / "bad_bool.jsonl"
+    bad_bool.write_text(
+        json.dumps({"sequence": True, "prev_hash": "0" * 64, "event_hash": "a" * 64}) + "\n",
+        encoding="utf-8",
+    )
+    assert _verify_structural_jsonl_chain(bad_bool)["valid"] is False
+
+    bad_hex = tmp_path / "bad_hex.jsonl"
+    bad_hex.write_text(
+        json.dumps({"sequence": 1, "prev_hash": "0" * 64, "event_hash": "not-hex"}) + "\n",
+        encoding="utf-8",
+    )
+    assert _verify_structural_jsonl_chain(bad_hex)["valid"] is False
+
+
+# --- P1-9: Graceful error handling on bad commands / malformed synthesizer output.json ---
+
+def test_p1_9_command_synthesizer_and_proposer_never_crash_on_bad_commands(tmp_path: Path):
+    repo = _init_repo(tmp_path)
+    from autopoiesis.models import FailureCluster
+
+    cluster = FailureCluster(
+        cluster_id="deadbeef",
+        tool="calc",
+        failure_class="calc.err",
+        template="err",
+        occurrences=1,
+        recent_24h_occurrences=1,
+    )
+    gen_bad_quote = CommandCurriculumGenerator(command='python -c "unterminated')
+    assert gen_bad_quote.generate_curriculum(cluster, None, repo) == []
+    assert gen_bad_quote.last_error is not None
+
+    gen_missing_bin = CommandCurriculumGenerator(command="/nonexistent_binary_xyz_999")
+    assert gen_missing_bin.generate_curriculum(cluster, None, repo) == []
+    assert gen_missing_bin.last_error is not None
+
+    # Synthesizer writing {"test_paths": null} must not raise TypeError
+    null_synth = tmp_path / "null_synth.py"
+    null_synth.write_text(
+        "import json, os\nfrom pathlib import Path\n"
+        "Path(os.environ['AUTOPOIESIS_OUTPUT_JSON']).write_text(json.dumps({'test_paths': None}))\n",
+        encoding="utf-8",
+    )
+    gen_null = CommandCurriculumGenerator(command=f"{sys.executable} {null_synth}")
+    assert gen_null.generate_curriculum(cluster, None, repo) == []
+
+    prop_bad_quote = CommandMutationEngine(repo_name="demo", command='python -c "unterminated')
+    assert prop_bad_quote.propose_mutation(cluster, repo) is None
+    assert prop_bad_quote.last_error is not None
+
+
+# --- P1-10: Argus string "is_error": "false" and bash: line 1: cmd normalization ---
+
+def test_p1_10_argus_string_false_is_error_and_shell_line_normalization(tmp_path: Path):
+    ledger = tmp_path / "audit.jsonl"
+    ledger.write_text(
+        json.dumps(
+            {
+                "sequence": 1,
+                "timestamp": "2026-12-04T10:00:00Z",
+                "event_type": "tool_execution",
+                "payload": {"tool": "terminal", "is_error": "false", "exit_code": 0},
+            }
+        )
+        + "\n"
+        + json.dumps(
+            {
+                "sequence": 2,
+                "timestamp": "2026-12-04T10:01:00Z",
+                "event_type": "tool_execution",
+                "payload": {"tool": "terminal", "is_error": "true", "error_snippet": "boom"},
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    events = list(ArgusTelemetrySource(ledger, lookback_days=0).iter_events())
+    assert len(events) == 2
+    assert events[0].status == "ok"
+    assert events[1].status == "error"
+
+    t1 = ClusterEngine.normalize_template("bash: line 1: foo: command not found")
+    t2 = ClusterEngine.normalize_template("sh: 42: bar: command not found")
+    assert t1 == t2 == "sh: <CMD>: command not found"
+
+
+# --- P1-11: Relative config paths resolve against repo_path regardless of process CWD ---
+
+def test_p1_11_relative_paths_resolve_against_repo_path_from_other_cwd(tmp_path: Path, monkeypatch):
+    repo = _init_repo(tmp_path)
+    (repo / "telemetry.jsonl").write_text(
+        json.dumps(
+            {
+                "sequence": 1,
+                "timestamp": "2026-12-04T10:00:00Z",
+                "tool": "calc",
+                "status": "error",
+                "error_message": "ZeroDivisionError",
+                "exit_code": 1,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    other_cwd = tmp_path / "somewhere_else"
+    other_cwd.mkdir()
+    monkeypatch.chdir(other_cwd)
+
+    cfg = AutopoiesisConfig.from_dict(
+        {
+            "project": {"name": "demo", "repo_path": str(repo)},
+            "telemetry": {"adapter": "jsonl", "path": "telemetry.jsonl", "lookback_days": 0},
+            "evaluation": {"test_command": f"{sys.executable} -m pytest -q", "enforce_red_first": False},
+            "deployment": {"branch": "main", "auto_merge": False},
+        }
+    )
+    res = AutopoiesisEngine.from_config(cfg).run_cycle(dry_run=True)
+    assert res["clusters_discovered"] == 1

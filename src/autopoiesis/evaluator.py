@@ -650,11 +650,10 @@ class SubprocessFitnessEvaluator(FitnessEvaluator):
             or any(_is_trivial_test_file(Path(p)) for p in synthetic_test_paths)
         )
 
-        # 1. Run Golden Test Suite (with JUnit XML parsing & isolated env; exclude synthetic tests)
+        # 1. Run Golden Test Suite (with JUnit XML parsing & isolated env).
+        # Exclude ONLY this cycle's newly generated synthetic_test_paths so previously
+        # promoted synthetic tests remain part of the golden regression suite (matching baseline).
         golden_ignores: List[Path] = [Path(p) for p in synthetic_test_paths]
-        synth_dir = worktree / "tests" / "autopoiesis_synthetic"
-        if synth_dir.exists() and synth_dir not in golden_ignores:
-            golden_ignores.append(synth_dir)
         golden = self._run_golden_suite(worktree, ignore_paths=golden_ignores)
         sub_env = golden["sub_env"]
 

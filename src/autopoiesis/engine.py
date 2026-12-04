@@ -67,13 +67,20 @@ class AutopoiesisEngine:
         repo_path = Path(config.project.repo_path).resolve()
         sandbox_base = repo_path / config.mutation.sandbox_dir
 
+        def _resolve_repo_rel(raw: Optional[str]) -> Optional[Path]:
+            if not raw:
+                return None
+            p = Path(raw)
+            return p if p.is_absolute() else (repo_path / p)
+
+        telem_path = _resolve_repo_rel(config.telemetry.path) or (repo_path / config.telemetry.path)
         if config.telemetry.adapter == "argus":
             telemetry_source: TelemetrySource = ArgusTelemetrySource(
-                Path(config.telemetry.path), lookback_days=config.telemetry.lookback_days
+                telem_path, lookback_days=config.telemetry.lookback_days
             )
         else:
             telemetry_source = JsonlTelemetrySource(
-                Path(config.telemetry.path), lookback_days=config.telemetry.lookback_days
+                telem_path, lookback_days=config.telemetry.lookback_days
             )
 
         cluster_engine = ClusterEngine()
@@ -105,10 +112,8 @@ class AutopoiesisEngine:
                 curriculum_generator = RedFirstCurriculumGenerator()
 
         proposer_memory: Optional[ProposerMemory] = None
-        if config.mutation.proposer_memory_path:
-            mem_p = Path(config.mutation.proposer_memory_path)
-            if not mem_p.is_absolute():
-                mem_p = repo_path / mem_p
+        mem_p = _resolve_repo_rel(config.mutation.proposer_memory_path)
+        if mem_p is not None:
             proposer_memory = ProposerMemory(mem_p)
 
         fitness_evaluator = SubprocessFitnessEvaluator(
@@ -119,16 +124,8 @@ class AutopoiesisEngine:
             enable_mutation_testing=config.evaluation.enable_mutation_testing,
             min_mutation_kill_score=config.evaluation.min_mutation_kill_score,
             outbound_gate_cmd=config.evaluation.outbound_gate_cmd,
-            audit_ledger_path=(
-                Path(config.evaluation.audit_ledger_path)
-                if config.evaluation.audit_ledger_path
-                else None
-            ),
-            argus_src=(
-                Path(config.evaluation.argus_src)
-                if config.evaluation.argus_src
-                else None
-            ),
+            audit_ledger_path=_resolve_repo_rel(config.evaluation.audit_ledger_path),
+            argus_src=_resolve_repo_rel(config.evaluation.argus_src),
         )
         pareto_gate = ParetoGate(
             max_allowed_latency_degradation_pct=config.evaluation.max_latency_degradation_pct,
@@ -138,16 +135,8 @@ class AutopoiesisEngine:
         deployment_manager = GitPromotionManager(
             repo_path=repo_path,
             release_branch=config.deployment.branch,
-            invariants_json_path=(
-                Path(config.deployment.invariants_json_path)
-                if config.deployment.invariants_json_path
-                else None
-            ),
-            invariants_txt_path=(
-                Path(config.deployment.invariants_txt_path)
-                if config.deployment.invariants_txt_path
-                else None
-            ),
+            invariants_json_path=_resolve_repo_rel(config.deployment.invariants_json_path),
+            invariants_txt_path=_resolve_repo_rel(config.deployment.invariants_txt_path),
         )
 
         return cls(
@@ -202,11 +191,18 @@ class AutopoiesisEngine:
             return report
 
         target_cluster: Optional[FailureCluster] = None
-        if self.proposer_memory is not None and self.max_attempts_per_cluster > 0:
+        if self.proposer_memory is not None:
             for cand in clusters:
-                if self.proposer_memory.attempt_count(cand.cluster_id) < self.max_attempts_per_cluster:
-                    target_cluster = cand
-                    break
+                if self.proposer_memory.is_promoted(cand.cluster_id):
+                    continue
+                if (
+                    self.max_attempts_per_cluster > 0
+                    and self.proposer_memory.attempt_count(cand.cluster_id)
+                    >= self.max_attempts_per_cluster
+                ):
+                    continue
+                target_cluster = cand
+                break
             if target_cluster is None:
                 report["status"] = "clusters_exhausted"
                 return report
@@ -256,16 +252,28 @@ class AutopoiesisEngine:
                     synthetic_tests, sandbox_path
                 )
                 if not is_red:
+                    synth_err = getattr(self.curriculum_generator, "last_error", None)
+                    reason = (
+                        f"Curriculum synthesis failed ({synth_err})."
+                        if (not synthetic_tests and synth_err)
+                        else "Challenge test passed on unpatched HEAD (violates RED-first invariant)."
+                    )
                     report["status"] = "challenge_not_red_on_head"
                     report["verdict"] = {
                         "is_pareto_dominant": False,
                         "zero_regression": True,
                         "defect_eliminated": False,
-                        "rejection_reasons": [
-                            "Challenge test passed on unpatched HEAD (violates RED-first invariant)."
-                        ],
+                        "rejection_reasons": [reason],
                         "reclaimed_tokens": 0,
                     }
+                    if self.proposer_memory is not None:
+                        self.proposer_memory.record_attempt(
+                            target_cluster.cluster_id,
+                            "none",
+                            "",
+                            "challenge_not_red_on_head",
+                            [reason],
+                        )
                     return report
 
             # 4. MUTATE: Apply proposed mutation

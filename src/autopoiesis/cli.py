@@ -78,7 +78,7 @@ mutation:
   sandbox_dir: ".autopoiesis/sandboxes"
   proposer_memory_path: ".autopoiesis/proposer_memory.json"
   max_attempts_per_cluster: 3
-  # proposer_command: "claude -p \"$(cat $AUTOPOIESIS_PROMPT_FILE)\""
+  # proposer_command: "sh -c 'claude -p \"$(cat \"$AUTOPOIESIS_PROMPT_FILE\")\"'"
 
 evaluation:
   test_command: "pytest -q"
@@ -87,7 +87,7 @@ evaluation:
   enforce_red_first: true
   enable_mutation_testing: false
   min_mutation_kill_score: 0.0
-  # synthesizer_command: "claude -p \"$(cat $AUTOPOIESIS_PROMPT_FILE)\""
+  # synthesizer_command: "sh -c 'claude -p \"$(cat \"$AUTOPOIESIS_PROMPT_FILE\")\"'"
   # outbound_gate_cmd: "python scripts/outbound_gate.py"
   # audit_ledger_path: "audit.jsonl"
 
