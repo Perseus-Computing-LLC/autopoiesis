@@ -37,7 +37,9 @@ class CurriculumGenerator(abc.ABC):
         if not test_paths:
             return False
 
-        sub_env = os.environ.copy()
+        strip = {"KIBISIS_PASSPHRASE", "KIBISIS_PASSPHRASE_FILE", "KIBISIS_SRC", "CI"}
+        sub_env = {k: v for k, v in os.environ.items() if k not in strip}
+        sub_env["PYTHONDONTWRITEBYTECODE"] = "1"
         pp = str(head_path)
         if pythonpath:
             pp = f"{pp}:{pythonpath}"
@@ -46,7 +48,7 @@ class CurriculumGenerator(abc.ABC):
 
         any_failed = False
         for tp in test_paths:
-            cmd = [sys.executable, "-m", "pytest", "-q", str(tp)]
+            cmd = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", str(tp)]
             try:
                 res = subprocess.run(
                     cmd,

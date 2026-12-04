@@ -92,3 +92,4 @@ class PromotionReceipt:
     promoted_artifacts: List[str]
     distilled_prompt_invariants: List[str]
     audit_receipt_seq: Optional[int] = None
+    reclaimed_prompt_tokens: int = 0

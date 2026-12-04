@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Optional
 
 from autopoiesis.config import AutopoiesisConfig
 from autopoiesis.curriculum import CurriculumGenerator, RedFirstCurriculumGenerator
@@ -72,15 +73,30 @@ class AutopoiesisEngine:
             curriculum_generator = RedFirstCurriculumGenerator()
 
         fitness_evaluator = SubprocessFitnessEvaluator(
-            golden_test_cmd=config.evaluation.test_command
+            golden_test_cmd=config.evaluation.test_command,
+            env_strip=config.evaluation.env_strip,
+            python_path=config.evaluation.python_path,
+            enable_mutation_testing=config.evaluation.enable_mutation_testing,
+            min_mutation_kill_score=config.evaluation.min_mutation_kill_score,
         )
         pareto_gate = ParetoGate(
             max_allowed_latency_degradation_pct=config.evaluation.max_latency_degradation_pct,
             prompt_token_dividend_per_rule=config.evaluation.prompt_token_dividend,
+            min_mutation_kill_score=config.evaluation.min_mutation_kill_score,
         )
         deployment_manager = GitPromotionManager(
             repo_path=repo_path,
             release_branch=config.deployment.branch,
+            invariants_json_path=(
+                Path(config.deployment.invariants_json_path)
+                if config.deployment.invariants_json_path
+                else None
+            ),
+            invariants_txt_path=(
+                Path(config.deployment.invariants_txt_path)
+                if config.deployment.invariants_txt_path
+                else None
+            ),
         )
 
         return cls(
@@ -96,16 +112,31 @@ class AutopoiesisEngine:
             auto_merge=config.deployment.auto_merge,
         )
 
+    def _promote(
+        self,
+        proposal: MutationProposal,
+        verdict: ParetoVerdict,
+        cluster: FailureCluster,
+    ) -> PromotionReceipt:
+        sig = inspect.signature(self.deployment_manager.promote_mutation)
+        if "cluster" in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        ):
+            return self.deployment_manager.promote_mutation(proposal, verdict, cluster=cluster)
+        return self.deployment_manager.promote_mutation(proposal, verdict)
+
     def run_cycle(self, dry_run: bool = False) -> Dict[str, Any]:
         """Execute a single end-to-end evolutionary cycle."""
         report: Dict[str, Any] = {
             "status": "idle",
             "clusters_discovered": 0,
             "selected_cluster": None,
+            "baseline": None,
             "mutation_proposed": None,
             "verdict": None,
             "promoted": False,
             "reclaimed_tokens": 0,
+            "reclaimed_prompt_tokens": 0,
         }
 
         # 1. SENSE: Read telemetry & cluster failures
@@ -131,6 +162,21 @@ class AutopoiesisEngine:
         branch_name = f"autopoiesis-eval-{target_cluster.cluster_id}"
         try:
             sandbox_path = self.worktree_manager.create_sandbox(branch_name)
+
+            # 2b. BASELINE: Measure unpatched HEAD before curriculum and mutation
+            baseline_report = self.fitness_evaluator.evaluate_baseline(sandbox_path)
+            if baseline_report is not None:
+                report["baseline"] = {
+                    "latency_ms": baseline_report.p95_latency_ms,
+                    "tests_passed": baseline_report.golden_tests_passed,
+                    "tests_failed": baseline_report.golden_tests_failed,
+                    "healthy": bool(
+                        baseline_report.details.get(
+                            "baseline_healthy",
+                            baseline_report.golden_tests_failed == 0 and baseline_report.test_pass_rate == 1.0,
+                        )
+                    ),
+                }
 
             # 3. CURRICULUM: Synthesize challenge tests
             synthetic_tests = self.curriculum_generator.generate_curriculum(
@@ -163,13 +209,14 @@ class AutopoiesisEngine:
 
             report["mutation_proposed"] = proposal.proposal_id
 
-            # 5. EVALUATE: Multi-objective Pareto evaluation
+            # 5. EVALUATE: Multi-objective Pareto evaluation against unpatched baseline
             fitness = self.fitness_evaluator.evaluate(proposal, synthetic_tests)
-            verdict = self.pareto_gate.evaluate_candidate(fitness)
+            verdict = self.pareto_gate.evaluate_candidate(fitness, baseline_report=baseline_report)
             report["verdict"] = {
                 "is_pareto_dominant": verdict.is_pareto_dominant,
                 "zero_regression": verdict.zero_regression,
                 "defect_eliminated": verdict.defect_eliminated,
+                "performance_acceptable": verdict.performance_acceptable,
                 "rejection_reasons": verdict.rejection_reasons,
                 "reclaimed_tokens": verdict.reclaimed_prompt_tokens,
             }
@@ -181,19 +228,22 @@ class AutopoiesisEngine:
                 report["promotion_skipped"] = "deployment.auto_merge is false"
             elif verdict.is_pareto_dominant and not dry_run:
                 try:
-                    receipt = self.deployment_manager.promote_mutation(proposal, verdict)
+                    receipt = self._promote(proposal, verdict, target_cluster)
                 except PromotionError as exc:
                     report["status"] = "promotion_failed"
                     report["promotion_error"] = str(exc)
                     return report
+                reclaimed = receipt.reclaimed_prompt_tokens
                 report["status"] = "promoted"
                 report["promoted"] = True
                 report["receipt"] = {
                     "release_id": receipt.release_id,
                     "commit_sha": receipt.commit_sha,
                     "distilled_rules": receipt.distilled_prompt_invariants,
+                    "reclaimed_prompt_tokens": reclaimed,
                 }
-                report["reclaimed_tokens"] = verdict.reclaimed_prompt_tokens
+                report["reclaimed_tokens"] = reclaimed
+                report["reclaimed_prompt_tokens"] = reclaimed
             else:
                 report["status"] = "evaluated_not_promoted" if not dry_run else "dry_run_evaluated"
 
