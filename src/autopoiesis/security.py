@@ -91,18 +91,27 @@ def scan_diff_for_secrets(
     worktree: Optional[Path] = None,
     target_files: Optional[List[str]] = None,
 ) -> List[Dict[str, Any]]:
-    """Scan added diff lines (and untracked/binary target files) for hardcoded credentials.
+    """Scan added diff lines AND all target files on disk for hardcoded credentials.
 
     Returns a list of sanitized findings `{rule, source, line}` containing no secret material.
     """
     findings: List[Dict[str, Any]] = []
-    files_in_diff: set[str] = set()
+    seen: set[Tuple[str, str, int]] = set()
+
+    def _add_finding(item: Dict[str, Any]) -> None:
+        key = (str(item["rule"]), str(item["source"]), int(item["line"]))
+        if key not in seen:
+            seen.add(key)
+            findings.append(item)
+
     current_source = "diff"
     line_num = 0
     in_hunk = False
     expect_plus_header = False
 
-    for raw_line in (diff_text or "").splitlines():
+    # Split strictly on LF ('\n') because unified diff lines are LF-delimited;
+    # str.splitlines() would split on \x0c/\r/\u2028 inside source content and drop hunk state.
+    for raw_line in (diff_text or "").split("\n"):
         if raw_line.startswith("diff --git "):
             in_hunk = False
             expect_plus_header = False
@@ -117,7 +126,6 @@ def scan_diff_for_secrets(
             if header.startswith("b/"):
                 header = header[2:]
             current_source = _normalize_rel_path(header) or "diff"
-            files_in_diff.add(current_source)
             line_num = 0
             in_hunk = False
             expect_plus_header = False
@@ -132,7 +140,8 @@ def scan_diff_for_secrets(
         if in_hunk:
             if raw_line.startswith("+"):
                 line_num += 1
-                findings.extend(_scan_line(raw_line[1:], current_source, max(line_num, 1)))
+                for hit in _scan_line(raw_line[1:], current_source, max(line_num, 1)):
+                    _add_finding(hit)
             elif raw_line.startswith(" "):
                 line_num += 1
             elif raw_line.startswith("-"):
@@ -142,31 +151,38 @@ def scan_diff_for_secrets(
             else:
                 in_hunk = False
 
-    # Also scan newly created/untracked/binary target files on disk.
+    # Always scan every target file directly on disk (never allow diff headers to exempt disk scan).
     if worktree is not None and target_files:
         wt_resolved = Path(worktree).resolve()
         for rel in target_files:
             rel_norm = _normalize_rel_path(rel)
             raw_cand = wt_resolved / rel
             if raw_cand.is_symlink():
-                findings.append({"rule": "symlink_escape", "source": rel_norm, "line": 0})
+                _add_finding({"rule": "symlink_escape", "source": rel_norm, "line": 0})
                 continue
             try:
                 cand = raw_cand.resolve()
             except OSError:
                 continue
             if not cand.is_relative_to(wt_resolved):
-                findings.append({"rule": "sandbox_path_escape", "source": rel_norm, "line": 0})
+                _add_finding({"rule": "sandbox_path_escape", "source": rel_norm, "line": 0})
                 continue
-            if rel_norm in files_in_diff or not cand.is_file():
+            if raw_cand.is_dir() or cand.is_dir():
+                _add_finding({"rule": "disallowed_directory_target", "source": rel_norm, "line": 0})
+                continue
+            if not cand.exists():
+                continue
+            if not cand.is_file():
+                _add_finding({"rule": "disallowed_nonregular_target", "source": rel_norm, "line": 0})
                 continue
             try:
                 raw_bytes = cand.read_bytes()
             except OSError:
                 continue
             text = raw_bytes.decode("utf-8", errors="replace")
-            for idx, line in enumerate(text.splitlines(), start=1):
-                findings.extend(_scan_line(line, rel_norm, idx))
+            for idx, line in enumerate(text.split("\n"), start=1):
+                for hit in _scan_line(line, rel_norm, idx):
+                    _add_finding(hit)
 
     return findings
 
@@ -195,7 +211,11 @@ def run_outbound_gate(
         cand = raw_cand.resolve()
         if not cand.is_relative_to(wt_resolved):
             return (False, f"target file escapes sandbox worktree: {rel}")
-        if cand.is_file():
+        if raw_cand.is_dir() or cand.is_dir():
+            return (False, f"target path is a directory/nested repo: {rel}")
+        if cand.exists():
+            if not cand.is_file():
+                return (False, f"target path is not a regular file: {rel}")
             paths_to_scan.append(str(cand))
 
     if not paths_to_scan:

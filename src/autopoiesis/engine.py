@@ -18,6 +18,8 @@ from autopoiesis.proposer import (
     CommandCurriculumGenerator,
     CommandMutationEngine,
     ProposerMemory,
+    snapshot_sandbox_for_evaluation,
+    verify_sandbox_after_evaluation,
 )
 from autopoiesis.telemetry import ArgusTelemetrySource, ClusterEngine, JsonlTelemetrySource, TelemetrySource
 
@@ -334,8 +336,26 @@ class AutopoiesisEngine:
                 return report
 
             # 5. EVALUATE: Multi-objective Pareto evaluation against unpatched baseline
+            # Snapshot worktree state before running untrusted candidate code to block TOCTOU tampering.
+            is_git_sandbox = (Path(sandbox_path) / ".git").exists()
+            eval_snap = (
+                snapshot_sandbox_for_evaluation(
+                    sandbox_path, proposal.target_files, synthetic_tests
+                )
+                if is_git_sandbox
+                else None
+            )
             fitness = self.fitness_evaluator.evaluate(proposal, synthetic_tests)
+            toctou_err = (
+                verify_sandbox_after_evaluation(sandbox_path, eval_snap)
+                if is_git_sandbox
+                else None
+            )
             verdict = self.pareto_gate.evaluate_candidate(fitness, baseline_report=baseline_report)
+            if toctou_err is not None:
+                verdict.is_pareto_dominant = False
+                verdict.security_verified = False
+                verdict.rejection_reasons.append(f"M4 Sandbox Integrity Breach: {toctou_err}")
             report["verdict"] = {
                 "is_pareto_dominant": verdict.is_pareto_dominant,
                 "zero_regression": verdict.zero_regression,

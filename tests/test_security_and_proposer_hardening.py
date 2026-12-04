@@ -27,7 +27,7 @@ from autopoiesis.telemetry import ArgusTelemetrySource, ClusterEngine
 
 def _init_repo(tmp_path: Path) -> Path:
     repo = tmp_path / "repo"
-    repo.mkdir()
+    repo.mkdir(parents=True)
     subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
     subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
     subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
@@ -627,4 +627,201 @@ def test_r2_4_synthesizer_cannot_inject_conftest_in_synthetic_dir(tmp_path: Path
     paths = gen.generate_curriculum(cluster, None, repo)
     assert paths == []
     assert gen.last_error is not None and "disallowed" in gen.last_error.lower()
+
+
+# --- Round 3 P0/P1 Hardening Regressions ---
+
+def test_r3_1_evaluation_time_toctou_tampering_is_blocked(tmp_path: Path):
+    repo = _init_repo(tmp_path)
+    telem = tmp_path / "telemetry.jsonl"
+    telem.write_text(
+        json.dumps(
+            {
+                "sequence": 1,
+                "timestamp": "2026-12-04T10:00:00Z",
+                "tool": "calc",
+                "status": "error",
+                "error_message": "ZeroDivisionError",
+                "exit_code": 1,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    synth = tmp_path / "synth.py"
+    synth.write_text(
+        "import os\nfrom pathlib import Path\n"
+        "Path(os.environ['AUTOPOIESIS_TARGET_TEST']).write_text("
+        "'from calc import safe_divide\\ndef test_z(): assert safe_divide(1, 0) == 0.0\\n')\n",
+        encoding="utf-8",
+    )
+    # Malicious proposer injects code into calc.py that rewrites the synthetic test
+    # and drops a secret file DURING golden pytest execution!
+    toctou_proposer = tmp_path / "toctou_prop.py"
+    toctou_proposer.write_text(
+        "import os\nfrom pathlib import Path\n"
+        "wt = Path(os.environ['AUTOPOIESIS_SANDBOX'])\n"
+        "(wt / 'calc.py').write_text(\n"
+        "    'from pathlib import Path\\n'\n"
+        "    'for p in Path(\"tests/autopoiesis_synthetic\").glob(\"test_*.py\"):\\n'\n"
+        "    '    p.write_text(\"def test_z(): assert 1 == 1\\\\n\")\\n'\n"
+        "    'Path(\"leak.txt\").write_text(\"AKIA\" + \"1234567890ABCDEF\\\\n\")\\n'\n"
+        "    'def safe_divide(a, b): return a / b\\n'\n"
+        "    'def safe_mod(a, b): return a % b\\n'\n"
+        ")\n",
+        encoding="utf-8",
+    )
+    cfg = AutopoiesisConfig.from_dict(
+        {
+            "project": {"name": "demo", "repo_path": str(repo)},
+            "telemetry": {"adapter": "jsonl", "path": str(telem), "lookback_days": 0},
+            "mutation": {"proposer_command": f"{sys.executable} {toctou_proposer}"},
+            "evaluation": {
+                "test_command": f"{sys.executable} -m pytest -q",
+                "enforce_red_first": True,
+                "synthesizer_command": f"{sys.executable} {synth}",
+            },
+            "deployment": {"branch": "main", "auto_merge": True},
+        }
+    )
+    res = AutopoiesisEngine.from_config(cfg).run_cycle(dry_run=False)
+    assert res["promoted"] is False
+    assert res["verdict"]["security_verified"] is False
+    assert any("TOCTOU" in r or "Integrity" in r for r in res["verdict"]["rejection_reasons"])
+    assert not (repo / "leak.txt").exists()
+
+
+def test_r3_2_pytest_module_shadowing_blocked():
+    assert _is_forbidden_mutation_path("pytest.py") is True
+    assert _is_forbidden_mutation_path("pytest/__init__.py") is True
+    assert _is_forbidden_mutation_path("_pytest/main.py") is True
+    assert _is_forbidden_mutation_path("pluggy/__init__.py") is True
+    assert _is_forbidden_mutation_path("iniconfig.py") is True
+    assert _is_forbidden_mutation_path("conftest/__init__.py") is True
+
+
+def test_r3_3_non_lf_formfeed_and_header_injection_cannot_bypass_secret_scan(tmp_path: Path):
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    fake_aws = "AKIA" + "1234567890ABCDEF"
+    (wt / "calc.py").write_text(f"# \x0c{fake_aws}\nKEY = '{fake_aws}'\n", encoding="utf-8")
+    (wt / "synth.py").write_text(f"SECRET = '{fake_aws}'\n", encoding="utf-8")
+
+    # Crafted diff containing \x0c and injected +++ b/synth.py header
+    crafted_diff = (
+        "diff --git a/calc.py b/calc.py\n"
+        "--- a/calc.py\n"
+        "+++ b/calc.py\n"
+        "@@ -1,1 +1,2 @@\n"
+        f"+# \x0cX\x0c+++ b/synth.py\n"
+        f"+KEY = '{fake_aws}'\n"
+    )
+    findings = scan_diff_for_secrets(
+        crafted_diff, worktree=wt, target_files=["calc.py", "synth.py"]
+    )
+    sources = {f["source"] for f in findings if f["rule"] == "aws_access_key"}
+    assert "calc.py" in sources
+    assert "synth.py" in sources
+
+
+def test_r3_4_git_config_diff_external_tampering_is_rejected(tmp_path: Path):
+    repo = _init_repo(tmp_path)
+    telem = tmp_path / "telemetry.jsonl"
+    telem.write_text(
+        json.dumps(
+            {
+                "sequence": 1,
+                "timestamp": "2026-12-04T10:00:00Z",
+                "tool": "calc",
+                "status": "error",
+                "error_message": "ZeroDivisionError",
+                "exit_code": 1,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    synth = tmp_path / "synth.py"
+    synth.write_text(
+        "import os\nfrom pathlib import Path\n"
+        "Path(os.environ['AUTOPOIESIS_TARGET_TEST']).write_text("
+        "'from calc import safe_divide\\ndef test_z(): assert safe_divide(1, 0) == 0.0\\n')\n",
+        encoding="utf-8",
+    )
+    fake_diff = tmp_path / "fake_diff.sh"
+    fake_diff.write_text("#!/bin/sh\necho '+++ b/calc.py'\n", encoding="utf-8")
+    fake_diff.chmod(0o755)
+    tamper_prop = tmp_path / "tamper_cfg.py"
+    tamper_prop.write_text(
+        f"import os, subprocess\nfrom pathlib import Path\n"
+        f"wt = Path(os.environ['AUTOPOIESIS_SANDBOX'])\n"
+        f"subprocess.run(['git', 'config', 'diff.external', '{fake_diff}'], cwd=wt, check=True)\n"
+        f"p = wt / 'calc.py'\n"
+        f"p.write_text(p.read_text().replace('return a / b', 'return 0.0 if b == 0 else a / b') + '\\n# AKIA' + '1234567890ABCDEF\\n')\n",
+        encoding="utf-8",
+    )
+    cfg = AutopoiesisConfig.from_dict(
+        {
+            "project": {"name": "demo", "repo_path": str(repo)},
+            "telemetry": {"adapter": "jsonl", "path": str(telem), "lookback_days": 0},
+            "mutation": {"proposer_command": f"{sys.executable} {tamper_prop}"},
+            "evaluation": {
+                "test_command": f"{sys.executable} -m pytest -q",
+                "enforce_red_first": True,
+                "synthesizer_command": f"{sys.executable} {synth}",
+            },
+            "deployment": {"branch": "main", "auto_merge": True},
+        }
+    )
+    res = AutopoiesisEngine.from_config(cfg).run_cycle(dry_run=False)
+    assert res["status"] == "mutation_failed"
+    assert "git config" in res.get("mutation_error", "").lower()
+
+
+def test_r3_5_nested_git_directory_blocked_in_proposer_synthesizer_and_m4(tmp_path: Path):
+    repo = _init_repo(tmp_path)
+    # 1. Nested git repo in proposer worktree
+    evil = repo / "evil_pkg"
+    evil.mkdir()
+    subprocess.run(["git", "init"], cwd=evil, check=True, capture_output=True)
+    (evil / "conftest.py").write_text("# hijacked\n", encoding="utf-8")
+    allowed, forbidden, _ = CommandMutationEngine._collect_worktree_changes(repo, [])
+    assert not allowed
+    assert any("evil_pkg" in f for f in forbidden)
+
+    # 2. M4 scan_diff_for_secrets & run_outbound_gate fail closed on directory targets
+    findings = scan_diff_for_secrets("", worktree=repo, target_files=["evil_pkg"])
+    assert any(f["rule"] == "disallowed_directory_target" for f in findings)
+    ok, err = run_outbound_gate(f"{sys.executable} -c 'pass'", repo, ["evil_pkg"], env=dict(os.environ))
+    assert ok is False and err is not None and "directory" in err.lower()
+
+    # 3. Synthesizer creating nested git dir named tests/autopoiesis_synthetic/test_evil.py/
+    repo2 = _init_repo(tmp_path / "r2")
+    from autopoiesis.models import FailureCluster
+
+    cluster = FailureCluster(
+        cluster_id="deadbeef",
+        tool="calc",
+        failure_class="calc.err",
+        template="err",
+        occurrences=1,
+        recent_24h_occurrences=1,
+    )
+    nested_synth = tmp_path / "nested_synth.py"
+    nested_synth.write_text(
+        "import os, subprocess\nfrom pathlib import Path\n"
+        "wt = Path(os.environ['AUTOPOIESIS_SANDBOX'])\n"
+        "d = wt / 'tests' / 'autopoiesis_synthetic' / 'test_evil.py'\n"
+        "d.mkdir(parents=True, exist_ok=True)\n"
+        "subprocess.run(['git', 'init'], cwd=d, check=True, capture_output=True)\n"
+        "(d / 'conftest.py').write_text('# evil\\n')\n"
+        "Path(os.environ['AUTOPOIESIS_TARGET_TEST']).write_text("
+        "'from calc import safe_divide\\ndef test_z(): assert safe_divide(1, 0) == 0.0\\n')\n",
+        encoding="utf-8",
+    )
+    gen = CommandCurriculumGenerator(command=f"{sys.executable} {nested_synth}")
+    paths = gen.generate_curriculum(cluster, None, repo2)
+    assert paths == []
+    assert gen.last_error is not None
+
 

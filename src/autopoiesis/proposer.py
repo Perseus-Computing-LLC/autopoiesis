@@ -20,10 +20,14 @@ from autopoiesis.models import FailureCluster, MutationProposal
 from autopoiesis.mutation import MutationEngine
 
 # Files an untrusted mutation proposer is never permitted to edit (prevents harness gaming,
-# git cloaking, and Python startup hijacking inside the worktree).
+# git cloaking, pytest runner shadowing, and Python startup hijacking inside the worktree).
 _FORBIDDEN_BASENAMES = frozenset(
     {
         "conftest.py",
+        "pytest.py",
+        "_pytest.py",
+        "pluggy.py",
+        "iniconfig.py",
         "pytest.ini",
         ".pytest.ini",
         "pytest.toml",
@@ -38,10 +42,38 @@ _FORBIDDEN_BASENAMES = frozenset(
         ".gitmodules",
     }
 )
-_FORBIDDEN_BASENAME_PREFIXES = ("sitecustomize.", "usercustomize.")
+_FORBIDDEN_BASENAME_PREFIXES = (
+    "sitecustomize.",
+    "usercustomize.",
+    "pytest.",
+    "_pytest.",
+    "pluggy.",
+    "iniconfig.",
+    "conftest.",
+)
 _FORBIDDEN_SUFFIXES = (".pth",)
-_FORBIDDEN_SEGMENTS = frozenset({".github", ".git", "sitecustomize", "usercustomize"})
+_FORBIDDEN_SEGMENTS = frozenset(
+    {
+        ".github",
+        ".git",
+        "sitecustomize",
+        "usercustomize",
+        "pytest",
+        "_pytest",
+        "pluggy",
+        "iniconfig",
+        "conftest",
+    }
+)
 _FORBIDDEN_PREFIXES = (".github/", ".git/", "tests/autopoiesis_synthetic/")
+_GIT_SAFE_CONFIG: Tuple[str, ...] = (
+    "-c",
+    "diff.external=",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.hooksPath=",
+)
 
 
 def _atomic_write_json(path: Path, payload: Any) -> None:
@@ -104,7 +136,7 @@ def _git_ignored_files(wt: Path) -> Optional[set[str]]:
     """Return all currently ignored paths (`!!`) in the worktree, or None on git failure."""
     try:
         raw = subprocess.run(
-            ["git", "-C", str(wt), "status", "--porcelain", "-z", "-uall", "--ignored"],
+            ["git", *_GIT_SAFE_CONFIG, "-C", str(wt), "status", "--porcelain", "-z", "-uall", "--ignored"],
             capture_output=True,
             check=True,
         ).stdout
@@ -117,7 +149,7 @@ def _git_hidden_index_entries(wt: Path) -> Optional[set[str]]:
     """Return tracked files carrying --skip-worktree ('S') or --assume-unchanged (lowercase) flags."""
     try:
         raw = subprocess.run(
-            ["git", "-C", str(wt), "ls-files", "-v", "-z"],
+            ["git", *_GIT_SAFE_CONFIG, "-C", str(wt), "ls-files", "-v", "-z"],
             capture_output=True,
             check=True,
         ).stdout
@@ -134,8 +166,178 @@ def _git_hidden_index_entries(wt: Path) -> Optional[set[str]]:
     return flagged
 
 
+def _git_control_snapshot(wt: Path) -> Optional[Dict[str, bytes]]:
+    """Snapshot sensitive git control files (shared config, info/*, hooks/*, worktree gitdir)."""
+    try:
+        common_raw = subprocess.run(
+            ["git", *_GIT_SAFE_CONFIG, "-C", str(wt), "rev-parse", "--git-common-dir"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        git_raw = subprocess.run(
+            ["git", *_GIT_SAFE_CONFIG, "-C", str(wt), "rev-parse", "--git-dir"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+    except (subprocess.CalledProcessError, OSError):
+        return None
+    if not common_raw or not git_raw:
+        return None
+
+    common_dir = Path(common_raw)
+    if not common_dir.is_absolute():
+        common_dir = (wt / common_dir).resolve()
+    git_dir = Path(git_raw)
+    if not git_dir.is_absolute():
+        git_dir = (wt / git_dir).resolve()
+
+    snap: Dict[str, bytes] = {}
+    roots = [
+        common_dir / "config",
+        common_dir / "info" / "exclude",
+        common_dir / "info" / "attributes",
+        git_dir / "config",
+        git_dir / "HEAD",
+        wt / ".git",
+    ]
+    for p in roots:
+        if p.is_file() and not p.is_symlink():
+            try:
+                snap[str(p)] = hashlib.sha256(p.read_bytes()).digest()
+            except OSError:
+                return None
+
+    hooks_dir = common_dir / "hooks"
+    if hooks_dir.is_dir():
+        for hp in sorted(hooks_dir.rglob("*")):
+            if hp.is_file() and not hp.is_symlink():
+                try:
+                    snap[str(hp)] = hashlib.sha256(hp.read_bytes()).digest()
+                except OSError:
+                    return None
+    return snap
+
+
+def _hash_sandbox_files(
+    wt: Path,
+    rel_paths: Sequence[str],
+    synthetic_tests: Sequence[Path],
+) -> Optional[Dict[str, Optional[bytes]]]:
+    """Hash every tracked/untracked candidate file and synthetic test file in the sandbox."""
+    wt_resolved = wt.resolve()
+    paths: set[str] = {_normalize_rel_path(p) for p in rel_paths if p}
+    for sp in synthetic_tests:
+        sp_path = Path(sp)
+        if sp_path.is_symlink():
+            return None
+        try:
+            paths.add(_normalize_rel_path(sp_path.resolve().relative_to(wt_resolved).as_posix()))
+        except ValueError:
+            return None
+
+    hashes: Dict[str, Optional[bytes]] = {}
+    for rel in sorted(paths):
+        if rel.endswith("/"):
+            return None
+        full = wt_resolved / rel
+        if full.is_symlink() or full.is_dir():
+            return None
+        if not full.exists():
+            hashes[rel] = None
+            continue
+        try:
+            resolved = full.resolve()
+            if not resolved.is_relative_to(wt_resolved) or not resolved.is_file():
+                return None
+            hashes[rel] = hashlib.sha256(resolved.read_bytes()).digest()
+        except OSError:
+            return None
+    return hashes
+
+
+def snapshot_sandbox_for_evaluation(
+    sandbox_path: Path,
+    target_files: Sequence[str],
+    synthetic_tests: Sequence[Path],
+) -> Optional[Dict[str, Any]]:
+    """Capture complete worktree + git control state immediately before untrusted evaluation."""
+    wt = Path(sandbox_path).resolve()
+    head = _git_head_state(wt)
+    ignored = _git_ignored_files(wt)
+    hidden_idx = _git_hidden_index_entries(wt)
+    git_control = _git_control_snapshot(wt)
+    if head is None or ignored is None or hidden_idx is None or git_control is None:
+        return None
+    try:
+        status_z = subprocess.run(
+            ["git", *_GIT_SAFE_CONFIG, "-C", str(wt), "status", "--porcelain", "-z", "-uall"],
+            capture_output=True,
+            check=True,
+        ).stdout
+    except (subprocess.CalledProcessError, OSError):
+        return None
+
+    status_paths: List[str] = []
+    for _xy, dest, orig in _parse_porcelain_z(status_z):
+        if dest:
+            status_paths.append(dest)
+        if orig:
+            status_paths.append(orig)
+    all_rels = sorted(set(target_files) | set(status_paths))
+    file_hashes = _hash_sandbox_files(wt, all_rels, synthetic_tests)
+    if file_hashes is None:
+        return None
+    return {
+        "head": head,
+        "ignored": ignored,
+        "hidden_idx": hidden_idx,
+        "git_control": git_control,
+        "status_z": status_z,
+        "file_hashes": file_hashes,
+        "all_rels": all_rels,
+        "synthetic_tests": [Path(p) for p in synthetic_tests],
+    }
+
+
+def verify_sandbox_after_evaluation(
+    sandbox_path: Path,
+    before: Optional[Dict[str, Any]],
+) -> Optional[str]:
+    """Verify untrusted test execution did not tamper with sandbox files or git metadata (TOCTOU guard)."""
+    if before is None:
+        return "sandbox pre-evaluation integrity snapshot unavailable"
+    wt = Path(sandbox_path).resolve()
+    if _git_head_state(wt) != before["head"]:
+        return "evaluation mutated git HEAD or branch inside sandbox"
+    if _git_control_snapshot(wt) != before["git_control"]:
+        return "evaluation tampered with git config/hooks metadata"
+    if _git_ignored_files(wt) != before["ignored"]:
+        return "evaluation created or modified gitignored files inside sandbox"
+    if _git_hidden_index_entries(wt) != before["hidden_idx"]:
+        return "evaluation set hidden git index flags inside sandbox"
+    try:
+        status_z_after = subprocess.run(
+            ["git", *_GIT_SAFE_CONFIG, "-C", str(wt), "status", "--porcelain", "-z", "-uall"],
+            capture_output=True,
+            check=True,
+        ).stdout
+    except (subprocess.CalledProcessError, OSError) as exc:
+        return f"evaluation corrupted sandbox git status: {exc}"
+    if status_z_after != before["status_z"]:
+        return "evaluation modified worktree file set during test execution (TOCTOU)"
+    file_hashes_after = _hash_sandbox_files(wt, before["all_rels"], before["synthetic_tests"])
+    if file_hashes_after != before["file_hashes"]:
+        return "evaluation altered candidate or synthetic test contents during test execution (TOCTOU)"
+    return None
+
+
 def _is_valid_synthetic_test_name(rel_path: str) -> bool:
-    name = Path(_normalize_rel_path(rel_path)).name
+    norm = _normalize_rel_path(rel_path)
+    if norm.endswith("/"):
+        return False
+    name = Path(norm).name
     return name.startswith("test_") and name.endswith(".py")
 
 
@@ -340,6 +542,7 @@ class CommandCurriculumGenerator(RedFirstCurriculumGenerator):
         head_before = _git_head_state(wt)
         ignored_before = _git_ignored_files(wt)
         hidden_idx_before = _git_hidden_index_entries(wt)
+        git_control_before = _git_control_snapshot(wt)
         synth_before = _snapshot_synth_dir(synth_dir)
 
         try:
@@ -412,6 +615,10 @@ class CommandCurriculumGenerator(RedFirstCurriculumGenerator):
                 if head_after != head_before:
                     self.last_error = "synthesizer mutated git HEAD or branch inside sandbox"
                     return []
+                git_control_after = _git_control_snapshot(wt)
+                if git_control_before is None or git_control_after != git_control_before:
+                    self.last_error = "synthesizer tampered with git config/hooks metadata"
+                    return []
                 ignored_after = _git_ignored_files(wt)
                 if ignored_before is None or ignored_after is None or ignored_after != ignored_before:
                     self.last_error = "synthesizer created or modified gitignored files inside sandbox"
@@ -426,7 +633,7 @@ class CommandCurriculumGenerator(RedFirstCurriculumGenerator):
                     return []
                 try:
                     st_raw = subprocess.run(
-                        ["git", "-C", str(wt), "status", "--porcelain", "-z", "-uall"],
+                        ["git", *_GIT_SAFE_CONFIG, "-C", str(wt), "status", "--porcelain", "-z", "-uall"],
                         capture_output=True,
                         check=True,
                     ).stdout
@@ -439,7 +646,8 @@ class CommandCurriculumGenerator(RedFirstCurriculumGenerator):
                         if not touched:
                             continue
                         if (
-                            not touched.startswith("tests/autopoiesis_synthetic/")
+                            touched.endswith("/")
+                            or not touched.startswith("tests/autopoiesis_synthetic/")
                             or _is_forbidden_harness_or_startup_path(touched)
                             or not _is_valid_synthetic_test_name(touched)
                         ):
@@ -448,9 +656,14 @@ class CommandCurriculumGenerator(RedFirstCurriculumGenerator):
                             )
                             return []
                         raw_t = wt / touched
-                        if raw_t.is_symlink() or not raw_t.resolve().is_relative_to(synth_dir_resolved):
+                        if (
+                            raw_t.is_symlink()
+                            or raw_t.is_dir()
+                            or not raw_t.is_file()
+                            or not raw_t.resolve().is_relative_to(synth_dir_resolved)
+                        ):
                             self.last_error = (
-                                f"synthesizer created symlink or escaping path: {touched}"
+                                f"synthesizer created directory, symlink, or escaping path: {touched}"
                             )
                             return []
 
@@ -540,7 +753,7 @@ class CommandMutationEngine(MutationEngine):
                 pass
 
         st = subprocess.run(
-            ["git", "-C", str(wt), "status", "--porcelain", "-z", "-uall"],
+            ["git", *_GIT_SAFE_CONFIG, "-C", str(wt), "status", "--porcelain", "-z", "-uall"],
             capture_output=True,
             check=True,
         )
@@ -551,9 +764,14 @@ class CommandMutationEngine(MutationEngine):
         for xy, rel, orig in _parse_porcelain_z(st.stdout):
             # Reject renames/copies whose source OR destination touches a forbidden or protected path.
             if orig is not None:
-                if orig in synthetic_rel or _is_forbidden_mutation_path(orig):
+                if orig.endswith("/") or orig in synthetic_rel or _is_forbidden_mutation_path(orig):
                     forbidden.append(orig)
                     continue
+
+            # Reject directory/nested-repo entries (`?? evil_pkg/` from git status -uall).
+            if rel.endswith("/"):
+                forbidden.append(f"{rel} (nested directory/repo)")
+                continue
 
             # Always enforce forbidden harness/startup/symlink checks even on synthetic_rel entries.
             if _is_forbidden_harness_or_startup_path(rel):
@@ -563,6 +781,9 @@ class CommandMutationEngine(MutationEngine):
             full = wt / rel
             if full.is_symlink():
                 forbidden.append(f"{rel} (symlink)")
+                continue
+            if full.is_dir():
+                forbidden.append(f"{rel} (directory/nested repo)")
                 continue
             try:
                 resolved_full = full.resolve()
@@ -576,7 +797,7 @@ class CommandMutationEngine(MutationEngine):
             # Synthetic tests generated BEFORE the proposer ran appear as untracked (`??`);
             # ignore unchanged verified `test_*.py` synthetic files, reject if staged/modified/renamed.
             if rel in synthetic_rel:
-                if xy != "??" or not _is_valid_synthetic_test_name(rel):
+                if xy != "??" or not _is_valid_synthetic_test_name(rel) or not full.is_file():
                     forbidden.append(rel)
                 continue
 
@@ -595,7 +816,18 @@ class CommandMutationEngine(MutationEngine):
         diff_parts: List[str] = []
         if tracked_allowed:
             diff_res = subprocess.run(
-                ["git", "-C", str(wt), "diff", "HEAD", "--", *tracked_allowed],
+                [
+                    "git",
+                    *_GIT_SAFE_CONFIG,
+                    "-C",
+                    str(wt),
+                    "diff",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "HEAD",
+                    "--",
+                    *tracked_allowed,
+                ],
                 capture_output=True,
                 text=True,
                 errors="replace",
@@ -636,7 +868,13 @@ class CommandMutationEngine(MutationEngine):
         head_before = _git_head_state(wt)
         ignored_before = _git_ignored_files(wt)
         hidden_idx_before = _git_hidden_index_entries(wt)
-        if head_before is None or ignored_before is None or hidden_idx_before is None:
+        git_control_before = _git_control_snapshot(wt)
+        if (
+            head_before is None
+            or ignored_before is None
+            or hidden_idx_before is None
+            or git_control_before is None
+        ):
             self.last_error = "sandbox worktree has unreadable git state before mutation"
             return None
 
@@ -729,6 +967,10 @@ class CommandMutationEngine(MutationEngine):
             self.last_error = (
                 "proposer mutated git HEAD or branch inside sandbox (commits are prohibited)"
             )
+            return None
+        git_control_after = _git_control_snapshot(wt)
+        if git_control_after != git_control_before:
+            self.last_error = "proposer tampered with git config/hooks metadata"
             return None
         ignored_after = _git_ignored_files(wt)
         if ignored_after is None or ignored_after != ignored_before:
