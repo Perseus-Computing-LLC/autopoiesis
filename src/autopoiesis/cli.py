@@ -76,16 +76,26 @@ telemetry:
 
 mutation:
   sandbox_dir: ".autopoiesis/sandboxes"
+  proposer_memory_path: ".autopoiesis/proposer_memory.json"
+  max_attempts_per_cluster: 3
+  # proposer_command: "claude -p \"$(cat $AUTOPOIESIS_PROMPT_FILE)\""
 
 evaluation:
   test_command: "pytest -q"
   max_latency_degradation_pct: 2.0
   prompt_token_dividend: 35
   enforce_red_first: true
+  enable_mutation_testing: false
+  min_mutation_kill_score: 0.0
+  # synthesizer_command: "claude -p \"$(cat $AUTOPOIESIS_PROMPT_FILE)\""
+  # outbound_gate_cmd: "python scripts/outbound_gate.py"
+  # audit_ledger_path: "audit.jsonl"
 
 deployment:
   branch: "main"
-  auto_merge: true
+  auto_merge: false
+  # invariants_json_path: "active_invariants.json"
+  # invariants_txt_path: "active_invariants.txt"
 """
         config_path.write_text(content, encoding="utf-8")
         print(f"Initialized {config_path} successfully.")

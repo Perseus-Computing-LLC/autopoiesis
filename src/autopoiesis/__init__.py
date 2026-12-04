@@ -1,6 +1,6 @@
 """Autopoiesis: Recursive Self-Evolution Engine for Software Suites."""
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 from autopoiesis.curriculum import CurriculumGenerator, FileBasedCurriculumGenerator
 from autopoiesis.deployment import DeploymentManager, GitPromotionManager

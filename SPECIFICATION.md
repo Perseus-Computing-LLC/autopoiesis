@@ -65,7 +65,7 @@ As identified across literature and empirical sweeps (arXiv:2609.24972, arXiv:26
 ## 3. The 5 Evolutionary Stages
 
 > **Design versus code.** This section describes the intended architecture. Each stage ends with an
-> *Implemented in 0.1.0* note that says what the code in `src/autopoiesis/` does today; where the two differ,
+> *Implemented in 0.2.0* note that says what the code in `src/autopoiesis/` does today; where the two differ,
 > the note is the accurate one.
 
 ### Stage 1: Telemetry & Fitness Sensing
@@ -73,9 +73,8 @@ As identified across literature and empirical sweeps (arXiv:2609.24972, arXiv:26
 * **Failure & Latency Clustering**: Clusters events by tool, failure class, and semantic error template.
 * **Statistical Defect Tracking**: Computes baseline error rates and Wilson confidence intervals for each cluster.
 
-*Implemented in 0.1.0:* `JsonlTelemetrySource` and `ArgusTelemetrySource` only; there is no OpenTelemetry reader.
-Events are clustered by tool and normalized error template, with a transient/deterministic flag. The per-cluster
-figure is a plain ratio; no confidence interval is computed.
+*Implemented in 0.2.0:* `JsonlTelemetrySource` and `ArgusTelemetrySource` (supporting live Telarch v3.14 `tool_execution` fields including `failure_class`, `error_snippet`, `stderr_tail`, `exception_class`, and `duration_ms`), with `lookback_days` filtering; there is no OpenTelemetry reader.
+Events are clustered by tool, resolved `failure_class`, and normalized error template, with sequential-retry transient/deterministic deconvolution, true 24-hour window counts, and 95% Wilson score confidence intervals.
 
 ### Stage 2: Hypothesis & Mutation Engine
 * **Isolation Guarantee**: All mutations occur in ephemeral, sandboxed Git worktrees (under `<repo>/<mutation.sandbox_dir>`, by default `<repo>/.autopoiesis/sandboxes`).
@@ -85,20 +84,14 @@ figure is a plain ratio; no confidence interval is computed.
   3. *Interface Hardening*: Upgrading tool schemas and contracts to eliminate ambiguity.
 * **Proposer Memory**: Tracks mutation history and rejected hypotheses to prevent cyclical repairs.
 
-*Implemented in 0.1.0:* `WorktreeManager` (in `mutation.py`) creates and removes the worktree and its branch.
-`PatchApplicatorMutationEngine` runs a caller-supplied `mutator_fn(cluster, sandbox_path)` and records the
-resulting diff; without one it proposes no change. None of the three mutation tiers is built in, and no mutation
-history is kept.
+*Implemented in 0.2.0:* `WorktreeManager` (in `mutation.py`) creates and removes isolated worktrees while protecting the configured release branch. `PatchApplicatorMutationEngine` runs a caller-supplied `mutator_fn`, and `CommandMutationEngine` (in `proposer.py`, configured via `mutation.proposer_command`) invokes an external CLI/agent inside the sandbox with stripped environment, synthetic-test tamper verification, and forbidden harness/config file guards (`conftest.py`, `pyproject.toml`, `pytest.ini`, `.github/`). `ProposerMemory` persists attempt history, deduplicates previously rejected diffs, injects prior rejection context into prompts, and enforces `max_attempts_per_cluster`. The three domain-specific mutation tiers are delegated to the configured proposer rather than hardcoded.
 
 ### Stage 3: Synthetic Curriculum & Challenge Generation
 * **Metamorphic Testing**: Generates test cases that assert invariant properties across varied inputs (e.g., path traversal edge cases, unicode paths, concurrency deadlocks).
 * **Adversarial Fuzzing**: Automatically creates property-based test suites targeting the modified module.
 * **Stress Benchmarks**: Measures execution latency, memory allocation, and CPU throughput under load.
 
-*Implemented in 0.1.0:* none of the three. A curriculum generator writes one pytest file per cluster: a
-caller-supplied synthesizer's output, or a placeholder (`RedFirstCurriculumGenerator`: a test that cannot pass;
-`FileBasedCurriculumGenerator`: `assert True`). With `enforce_red_first` the engine checks that the file fails on
-the unpatched head before mutating. No benchmark is run (`benchmark_cmd` is stored and unused).
+*Implemented in 0.2.0:* `RedFirstCurriculumGenerator` (with caller-supplied `test_synthesizer`) and `CommandCurriculumGenerator` (configured via `evaluation.synthesizer_command`) generate RED-first pytest challenge files under `tests/autopoiesis_synthetic/`, verified to fail on unpatched HEAD in a stripped, cache-free subprocess (`enforce_red_first`). `SubprocessFitnessEvaluator` also executes optional `benchmark_command` when configured. Automated metamorphic fuzzing and property-based test synthesis are not yet built in.
 
 ### Stage 4: Multi-Objective Pareto Selection Gate
 A candidate mutation $C$ is rejected if it fails any dimension of the Pareto gate:
@@ -107,13 +100,11 @@ A candidate mutation $C$ is rejected if it fails any dimension of the Pareto gat
 3. **Performance Envelope ($M_3$)**: Wall-clock latency and resident memory within noise threshold ($\le 2\%$ delta) or strictly superior.
 4. **OpSec & Invariant Safety ($M_4$)**: Zero secret leakage, clean cryptographic hash chain continuity in Argus, and compliance with outbound gates.
 
-*Implemented in 0.1.0:* $M_1$ is one run of the configured test command (a shell command; exit 0 = pass; a
-timeout is a failure); nothing runs `cargo test` unless that is the command. $M_2$ is: the challenge file passes,
-is not trivial (a test made only of `assert True` / `pass`) and the mutation is not empty; there is no statistics
-and no replay buffer. $M_3$: the wall-clock time of the test command is recorded, but the engine supplies no
-baseline, so the latency comparison never runs; the memory figure is a constant. $M_4$: both flags are constants
-(`True`); no secret scan and no hash-chain check is performed. A mutation kill score, when a caller supplies one,
-is compared with `min_mutation_kill_score` (default 0.0); the engine does not compute it.
+*Implemented in 0.2.0:*
+- **$M_1$**: Runs the configured golden test command inside a credential-stripped, bytecode-free, cache-free environment with JUnit XML parsing (`passed`/`failed`/`error`/`skipped`, exact failing test IDs, fail-closed on all-skipped suites or baseline pass-count drops).
+- **$M_2$**: Requires a non-empty mutation diff and non-trivial synthetic challenge tests (AST anti-triviality gate rejecting constant assertions, dead branches, short-circuit `or True` / `and False`, and inert tests), plus optional AST-based `DifferentialMutationTester` (`enable_mutation_testing`, `min_mutation_kill_score`) verifying the tests kill injected mutants in modified lines. Historical replay buffers are not yet implemented.
+- **$M_3$**: Captures an unpatched HEAD baseline via `evaluate_baseline()` before mutation and enforces `max_latency_degradation_pct` against baseline latency (using JUnit test-execution time or `benchmark_command` timing). Resident memory (`memory_peak_mb`) is still a placeholder constant.
+- **$M_4$**: Scans added diff lines and untracked target files for hardcoded credentials (`security.scan_diff_for_secrets`, emitting sanitized rule/line findings only), optionally invokes a configured `outbound_gate_cmd`, and verifies Argus hash-chain integrity (`security.verify_audit_chain`, using `argus_ledger` when installed or structural JSONL chain verification as fallback) when `audit_ledger_path` is configured.
 
 ### Stage 5: Autogenous Promotion & Prompt Distillation
 * **Self-Hosting Promotion**:
@@ -125,14 +116,7 @@ is compared with `min_mutation_kill_score` (default 0.0); the engine does not co
   - The corresponding temporary invariant in Harpe/Kibisis is marked as `graduated_to_code` and permanently removed from prompt assembly.
   - Context tokens are immediately reclaimed for reasoning and user domain context.
 
-*Implemented in 0.1.0:* promotion happens only when `deployment.auto_merge` is true and the cycle is not a dry
-run. `GitPromotionManager` commits the candidate in its worktree and fast-forwards the configured release branch
-to that commit SHA (in the worktree that has the branch checked out, otherwise by a compare-and-swap ref update);
-if that is not possible it raises `PromotionError` and writes nothing. After a successful fast-forward it appends
-an unsigned event to the Argus ledger when a ledger path was given and `argus_ledger` is importable, and writes a
-JSON card under `.autopoiesis/attestations/`; a failure of either write is ignored. Nothing is rebuilt,
-installed, restarted or hot-swapped. No invariant is marked or removed in Harpe/Kibisis: the receipt carries the
-label `invariant.<cluster id>` and a fixed token estimate.
+*Implemented in 0.2.0:* Promotion happens only when `deployment.auto_merge` is true and the cycle is not a dry run. `GitPromotionManager` pre-validates any configured invariants store before mutating git refs, commits the candidate in its worktree, fast-forwards the configured release branch (failing closed with `PromotionError` if non-fast-forward), marks matching invariants in `active_invariants.json` as `graduated_to_code` (syncing Telarch v3 `invariants` and `efficacy_tracker` maps), atomically regenerates `active_invariants.txt`, records actual reclaimed tokens, appends an attestation event to the Argus ledger when configured and `argus_ledger` is importable, and writes a local JSON attestation card under `.autopoiesis/attestations/`. Wheel rebuilds and daemon hot-swaps remain delegated to external deployment pipelines.
 
 ### Separate from the five stages: the red-first review loop (`redteam.py`)
 `autopoiesis redteam` implements the gates of an adversarial review loop between two untrusted agents (a
