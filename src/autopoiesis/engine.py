@@ -59,9 +59,13 @@ class AutopoiesisEngine:
         sandbox_base = repo_path / config.mutation.sandbox_dir
 
         if config.telemetry.adapter == "argus":
-            telemetry_source: TelemetrySource = ArgusTelemetrySource(Path(config.telemetry.path))
+            telemetry_source: TelemetrySource = ArgusTelemetrySource(
+                Path(config.telemetry.path), lookback_days=config.telemetry.lookback_days
+            )
         else:
-            telemetry_source = JsonlTelemetrySource(Path(config.telemetry.path))
+            telemetry_source = JsonlTelemetrySource(
+                Path(config.telemetry.path), lookback_days=config.telemetry.lookback_days
+            )
 
         cluster_engine = ClusterEngine()
         worktree_manager = WorktreeManager(repo_path, sandbox_base)
@@ -152,7 +156,11 @@ class AutopoiesisEngine:
         report["selected_cluster"] = {
             "cluster_id": target_cluster.cluster_id,
             "tool": target_cluster.tool,
+            "failure_class": target_cluster.failure_class,
             "occurrences": target_cluster.occurrences,
+            "recent_24h_occurrences": target_cluster.recent_24h_occurrences,
+            "baseline_rate": round(target_cluster.baseline_rate, 6),
+            "wilson_ci": [round(target_cluster.wilson_lower, 6), round(target_cluster.wilson_upper, 6)],
             "template": target_cluster.template,
             "is_transient": target_cluster.is_transient,
         }

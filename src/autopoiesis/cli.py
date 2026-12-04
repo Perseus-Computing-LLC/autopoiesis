@@ -112,9 +112,13 @@ deployment:
             telem_path = Path(config.project.repo_path) / telem_path
 
         if config.telemetry.adapter == "argus":
-            source: TelemetrySource = ArgusTelemetrySource(telem_path)
+            source: TelemetrySource = ArgusTelemetrySource(
+                telem_path, lookback_days=config.telemetry.lookback_days
+            )
         else:
-            source = JsonlTelemetrySource(telem_path)
+            source = JsonlTelemetrySource(
+                telem_path, lookback_days=config.telemetry.lookback_days
+            )
 
         events = list(source.iter_events())
         engine = ClusterEngine()
@@ -127,6 +131,7 @@ deployment:
             "project": config.project.name,
             "repo_path": str(config.project.repo_path),
             "telemetry_source": str(telem_path),
+            "lookback_days": config.telemetry.lookback_days,
             "events_ingested": len(events),
             "total_clusters": len(clusters),
             "deterministic_clusters": len(deterministic),
@@ -135,7 +140,11 @@ deployment:
                 {
                     "cluster_id": c.cluster_id,
                     "tool": c.tool,
+                    "failure_class": c.failure_class,
                     "occurrences": c.occurrences,
+                    "recent_24h_occurrences": c.recent_24h_occurrences,
+                    "baseline_rate": round(c.baseline_rate, 6),
+                    "wilson_ci": [round(c.wilson_lower, 6), round(c.wilson_upper, 6)],
                     "is_transient": c.is_transient,
                     "template": c.template,
                 }
