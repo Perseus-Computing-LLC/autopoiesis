@@ -15,9 +15,10 @@ from autopoiesis.models import FailureCluster, MutationProposal
 class WorktreeManager:
     """Manages ephemeral Git worktrees for safe, sandboxed mutation and evaluation."""
 
-    def __init__(self, repo_path: Path, worktree_base: Path):
+    def __init__(self, repo_path: Path, worktree_base: Path, release_branch: str = "main"):
         self.repo_path = Path(repo_path).resolve()
         self.worktree_base = Path(worktree_base).resolve()
+        self.release_branch = release_branch
         self.worktree_base.mkdir(parents=True, exist_ok=True)
 
     def create_sandbox(self, branch_name: str) -> Path:
@@ -51,7 +52,7 @@ class WorktreeManager:
             ["git", "-C", str(self.repo_path), "worktree", "prune"],
             capture_output=True, text=True
         )
-        if inferred_branch and inferred_branch != "main":
+        if inferred_branch and inferred_branch not in ("main", self.release_branch):
             subprocess.run(
                 ["git", "-C", str(self.repo_path), "branch", "-D", inferred_branch],
                 capture_output=True, text=True

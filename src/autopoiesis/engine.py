@@ -14,6 +14,11 @@ from autopoiesis.evaluator import FitnessEvaluator, SubprocessFitnessEvaluator
 from autopoiesis.gate import ParetoGate
 from autopoiesis.models import FailureCluster, MutationProposal, ParetoVerdict, PromotionReceipt
 from autopoiesis.mutation import MutationEngine, PatchApplicatorMutationEngine, WorktreeManager
+from autopoiesis.proposer import (
+    CommandCurriculumGenerator,
+    CommandMutationEngine,
+    ProposerMemory,
+)
 from autopoiesis.telemetry import ArgusTelemetrySource, ClusterEngine, JsonlTelemetrySource, TelemetrySource
 
 logger = logging.getLogger("autopoiesis")
@@ -34,6 +39,8 @@ class AutopoiesisEngine:
         deployment_manager: DeploymentManager,
         enforce_red_first: bool = False,
         auto_merge: bool = True,
+        proposer_memory: Optional[ProposerMemory] = None,
+        max_attempts_per_cluster: int = 0,
     ):
         self.telemetry_source = telemetry_source
         self.cluster_engine = cluster_engine
@@ -46,6 +53,8 @@ class AutopoiesisEngine:
         self.enforce_red_first = enforce_red_first
         # False: evaluate and report, never call the deployment manager (config: deployment.auto_merge)
         self.auto_merge = auto_merge
+        self.proposer_memory = proposer_memory
+        self.max_attempts_per_cluster = max_attempts_per_cluster
 
     @classmethod
     def from_config(
@@ -68,16 +77,43 @@ class AutopoiesisEngine:
             )
 
         cluster_engine = ClusterEngine()
-        worktree_manager = WorktreeManager(repo_path, sandbox_base)
+        worktree_manager = WorktreeManager(
+            repo_path, sandbox_base, release_branch=config.deployment.branch
+        )
 
         if mutation_engine is None:
-            mutation_engine = PatchApplicatorMutationEngine(repo_name=config.project.name)
+            if config.mutation.proposer_command:
+                mutation_engine = CommandMutationEngine(
+                    repo_name=config.project.name,
+                    command=config.mutation.proposer_command,
+                    timeout_seconds=config.mutation.proposer_timeout_seconds,
+                    env_strip=config.evaluation.env_strip,
+                    env_passthrough=config.mutation.proposer_env_passthrough,
+                )
+            else:
+                mutation_engine = PatchApplicatorMutationEngine(repo_name=config.project.name)
 
         if curriculum_generator is None:
-            curriculum_generator = RedFirstCurriculumGenerator()
+            if config.evaluation.synthesizer_command:
+                curriculum_generator = CommandCurriculumGenerator(
+                    command=config.evaluation.synthesizer_command,
+                    timeout_seconds=config.evaluation.synthesizer_timeout_seconds,
+                    env_strip=config.evaluation.env_strip,
+                    env_passthrough=config.evaluation.synthesizer_env_passthrough,
+                )
+            else:
+                curriculum_generator = RedFirstCurriculumGenerator()
+
+        proposer_memory: Optional[ProposerMemory] = None
+        if config.mutation.proposer_memory_path:
+            mem_p = Path(config.mutation.proposer_memory_path)
+            if not mem_p.is_absolute():
+                mem_p = repo_path / mem_p
+            proposer_memory = ProposerMemory(mem_p)
 
         fitness_evaluator = SubprocessFitnessEvaluator(
             golden_test_cmd=config.evaluation.test_command,
+            benchmark_cmd=config.evaluation.benchmark_command,
             env_strip=config.evaluation.env_strip,
             python_path=config.evaluation.python_path,
             enable_mutation_testing=config.evaluation.enable_mutation_testing,
@@ -125,6 +161,8 @@ class AutopoiesisEngine:
             deployment_manager=deployment_manager,
             enforce_red_first=config.evaluation.enforce_red_first,
             auto_merge=config.deployment.auto_merge,
+            proposer_memory=proposer_memory,
+            max_attempts_per_cluster=config.mutation.max_attempts_per_cluster,
         )
 
     def _promote(
@@ -163,7 +201,17 @@ class AutopoiesisEngine:
             report["status"] = "no_clusters"
             return report
 
-        target_cluster = clusters[0]
+        target_cluster: Optional[FailureCluster] = None
+        if self.proposer_memory is not None and self.max_attempts_per_cluster > 0:
+            for cand in clusters:
+                if self.proposer_memory.attempt_count(cand.cluster_id) < self.max_attempts_per_cluster:
+                    target_cluster = cand
+                    break
+            if target_cluster is None:
+                report["status"] = "clusters_exhausted"
+                return report
+        else:
+            target_cluster = clusters[0]
         report["selected_cluster"] = {
             "cluster_id": target_cluster.cluster_id,
             "tool": target_cluster.tool,
@@ -221,12 +269,61 @@ class AutopoiesisEngine:
                     return report
 
             # 4. MUTATE: Apply proposed mutation
-            proposal = self.mutation_engine.propose_mutation(target_cluster, sandbox_path)
+            prior_rejections = (
+                self.proposer_memory.recent_rejections(target_cluster.cluster_id)
+                if self.proposer_memory is not None
+                else []
+            )
+            prop_sig = inspect.signature(self.mutation_engine.propose_mutation)
+            prop_kwargs: Dict[str, Any] = {}
+            if "synthetic_tests" in prop_sig.parameters:
+                prop_kwargs["synthetic_tests"] = synthetic_tests
+            if "prior_rejections" in prop_sig.parameters:
+                prop_kwargs["prior_rejections"] = prior_rejections
+
+            proposal = self.mutation_engine.propose_mutation(
+                target_cluster, sandbox_path, **prop_kwargs
+            )
             if not proposal:
                 report["status"] = "mutation_failed"
+                mut_err = getattr(self.mutation_engine, "last_error", None)
+                if mut_err:
+                    report["mutation_error"] = mut_err
+                if self.proposer_memory is not None:
+                    self.proposer_memory.record_attempt(
+                        target_cluster.cluster_id,
+                        "none",
+                        "",
+                        "mutation_failed",
+                        [mut_err or "proposer returned no mutation"],
+                    )
                 return report
 
             report["mutation_proposed"] = proposal.proposal_id
+
+            if (
+                self.proposer_memory is not None
+                and self.proposer_memory.has_failed_diff(target_cluster.cluster_id, proposal.diff)
+            ):
+                report["status"] = "duplicate_failed_proposal"
+                report["verdict"] = {
+                    "is_pareto_dominant": False,
+                    "zero_regression": False,
+                    "defect_eliminated": False,
+                    "performance_acceptable": False,
+                    "rejection_reasons": [
+                        "Duplicate mutation diff previously rejected for this cluster."
+                    ],
+                    "reclaimed_tokens": 0,
+                }
+                self.proposer_memory.record_attempt(
+                    target_cluster.cluster_id,
+                    proposal.proposal_id,
+                    proposal.diff,
+                    "duplicate_failed_proposal",
+                    report["verdict"]["rejection_reasons"],
+                )
+                return report
 
             # 5. EVALUATE: Multi-objective Pareto evaluation against unpatched baseline
             fitness = self.fitness_evaluator.evaluate(proposal, synthetic_tests)
@@ -236,6 +333,8 @@ class AutopoiesisEngine:
                 "zero_regression": verdict.zero_regression,
                 "defect_eliminated": verdict.defect_eliminated,
                 "performance_acceptable": verdict.performance_acceptable,
+                "security_verified": verdict.security_verified,
+                "mutation_kill_score": fitness.mutation_kill_score,
                 "rejection_reasons": verdict.rejection_reasons,
                 "reclaimed_tokens": verdict.reclaimed_prompt_tokens,
             }
@@ -251,6 +350,14 @@ class AutopoiesisEngine:
                 except PromotionError as exc:
                     report["status"] = "promotion_failed"
                     report["promotion_error"] = str(exc)
+                    if self.proposer_memory is not None:
+                        self.proposer_memory.record_attempt(
+                            target_cluster.cluster_id,
+                            proposal.proposal_id,
+                            proposal.diff,
+                            "promotion_failed",
+                            [str(exc)],
+                        )
                     return report
                 reclaimed = receipt.reclaimed_prompt_tokens
                 report["status"] = "promoted"
@@ -265,6 +372,20 @@ class AutopoiesisEngine:
                 report["reclaimed_prompt_tokens"] = reclaimed
             else:
                 report["status"] = "evaluated_not_promoted" if not dry_run else "dry_run_evaluated"
+
+            if self.proposer_memory is not None:
+                mem_status = (
+                    "dry_run_dominant"
+                    if (dry_run and verdict.is_pareto_dominant)
+                    else report["status"]
+                )
+                self.proposer_memory.record_attempt(
+                    target_cluster.cluster_id,
+                    proposal.proposal_id,
+                    proposal.diff,
+                    mem_status,
+                    verdict.rejection_reasons,
+                )
 
             return report
 

@@ -30,14 +30,20 @@ class TelemetryConfig:
 @dataclasses.dataclass
 class MutationConfig:
     sandbox_dir: str = ".autopoiesis/sandboxes"
+    proposer_command: Optional[str] = None
+    proposer_timeout_seconds: int = 300
+    proposer_env_passthrough: List[str] = dataclasses.field(default_factory=list)
+    proposer_memory_path: Optional[str] = None
+    max_attempts_per_cluster: int = 0
 
 
 @dataclasses.dataclass
 class EvaluationConfig:
     test_command: str = "pytest -q"
+    benchmark_command: Optional[str] = None
     max_latency_degradation_pct: float = 2.0
-    prompt_token_dividend: int = 35
     enforce_red_first: bool = True
+    prompt_token_dividend: int = 35
     enable_mutation_testing: bool = False
     min_mutation_kill_score: float = 0.0
     env_strip: Optional[List[str]] = None
@@ -45,6 +51,9 @@ class EvaluationConfig:
     outbound_gate_cmd: Optional[str] = None
     audit_ledger_path: Optional[str] = None
     argus_src: Optional[str] = None
+    synthesizer_command: Optional[str] = None
+    synthesizer_timeout_seconds: int = 180
+    synthesizer_env_passthrough: List[str] = dataclasses.field(default_factory=list)
 
 
 def _flag(value: Any, key: str) -> bool:
@@ -99,9 +108,15 @@ class AutopoiesisConfig:
             ),
             mutation=MutationConfig(
                 sandbox_dir=mut_data.get("sandbox_dir", ".autopoiesis/sandboxes"),
+                proposer_command=mut_data.get("proposer_command"),
+                proposer_timeout_seconds=int(mut_data.get("proposer_timeout_seconds", 300)),
+                proposer_env_passthrough=list(mut_data.get("proposer_env_passthrough") or []),
+                proposer_memory_path=mut_data.get("proposer_memory_path"),
+                max_attempts_per_cluster=int(mut_data.get("max_attempts_per_cluster", 0)),
             ),
             evaluation=EvaluationConfig(
                 test_command=eval_data.get("test_command", "pytest -q"),
+                benchmark_command=eval_data.get("benchmark_command"),
                 max_latency_degradation_pct=float(eval_data.get("max_latency_degradation_pct", 2.0)),
                 prompt_token_dividend=int(eval_data.get("prompt_token_dividend", 35)),
                 enforce_red_first=_flag(eval_data.get("enforce_red_first", True), "evaluation.enforce_red_first"),
@@ -115,6 +130,9 @@ class AutopoiesisConfig:
                 outbound_gate_cmd=eval_data.get("outbound_gate_cmd"),
                 audit_ledger_path=eval_data.get("audit_ledger_path"),
                 argus_src=eval_data.get("argus_src"),
+                synthesizer_command=eval_data.get("synthesizer_command"),
+                synthesizer_timeout_seconds=int(eval_data.get("synthesizer_timeout_seconds", 180)),
+                synthesizer_env_passthrough=list(eval_data.get("synthesizer_env_passthrough") or []),
             ),
             deployment=DeploymentConfig(
                 branch=deploy_data.get("branch", "main"),
