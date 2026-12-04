@@ -74,7 +74,29 @@ class ParetoGate:
 
         # 5. Differential Mutation Testing Check (Causal Minimality)
         mutation_testing_passed = True
-        if candidate_report.mutation_kill_score is not None:
+        if self.min_mutation_kill_score > 0:
+            mt_info = candidate_report.details.get("mutation_testing")
+            mt_exempt = bool(
+                candidate_report.details.get("mutation_testing_exempt", False)
+                or (isinstance(mt_info, dict) and mt_info.get("exempt", False))
+            )
+            if candidate_report.mutation_kill_score is None:
+                if not mt_exempt:
+                    mutation_testing_passed = False
+                    reason_detail = (
+                        f" ({mt_info.get('reason')})"
+                        if isinstance(mt_info, dict) and mt_info.get("reason")
+                        else ""
+                    )
+                    rejections.append(
+                        f"Mutation Kill Score unmeasured{reason_detail}: required >= {self.min_mutation_kill_score:.2f} for causal minimality."
+                    )
+            elif candidate_report.mutation_kill_score < self.min_mutation_kill_score:
+                mutation_testing_passed = False
+                rejections.append(
+                    f"Mutation Kill Score failure: {candidate_report.mutation_kill_score:.2f} < {self.min_mutation_kill_score:.2f} (patch delta contains surviving mutants / dead code)."
+                )
+        elif candidate_report.mutation_kill_score is not None:
             if candidate_report.mutation_kill_score < self.min_mutation_kill_score:
                 mutation_testing_passed = False
                 rejections.append(

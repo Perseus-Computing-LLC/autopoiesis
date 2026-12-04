@@ -38,6 +38,7 @@ class CurriculumGenerator(abc.ABC):
             return False
 
         sub_env = os.environ.copy()
+        sub_env["PYTHONDONTWRITEBYTECODE"] = "1"
         pp = str(head_path)
         if pythonpath:
             pp = f"{pp}:{pythonpath}"
@@ -46,7 +47,7 @@ class CurriculumGenerator(abc.ABC):
 
         any_failed = False
         for tp in test_paths:
-            cmd = [sys.executable, "-m", "pytest", "-q", str(tp)]
+            cmd = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", str(tp)]
             try:
                 res = subprocess.run(
                     cmd,

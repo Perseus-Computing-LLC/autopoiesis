@@ -5,7 +5,7 @@ from __future__ import annotations
 import dataclasses
 import json
 from pathlib import Path
-from typing import Any, Dict, Optional, Union
+from typing import Any, Dict, List, Optional, Union
 
 try:
     import yaml
@@ -38,6 +38,10 @@ class EvaluationConfig:
     max_latency_degradation_pct: float = 2.0
     prompt_token_dividend: int = 35
     enforce_red_first: bool = True
+    enable_mutation_testing: bool = False
+    min_mutation_kill_score: float = 0.0
+    env_strip: Optional[List[str]] = None
+    python_path: Optional[str] = None
 
 
 def _flag(value: Any, key: str) -> bool:
@@ -57,6 +61,8 @@ def _flag(value: Any, key: str) -> bool:
 class DeploymentConfig:
     branch: str = "main"
     auto_merge: bool = True
+    invariants_json_path: Optional[str] = None
+    invariants_txt_path: Optional[str] = None
 
 
 @dataclasses.dataclass
@@ -96,10 +102,19 @@ class AutopoiesisConfig:
                 max_latency_degradation_pct=float(eval_data.get("max_latency_degradation_pct", 2.0)),
                 prompt_token_dividend=int(eval_data.get("prompt_token_dividend", 35)),
                 enforce_red_first=_flag(eval_data.get("enforce_red_first", True), "evaluation.enforce_red_first"),
+                enable_mutation_testing=_flag(
+                    eval_data.get("enable_mutation_testing", False),
+                    "evaluation.enable_mutation_testing",
+                ),
+                min_mutation_kill_score=float(eval_data.get("min_mutation_kill_score", 0.0)),
+                env_strip=list(eval_data["env_strip"]) if eval_data.get("env_strip") is not None else None,
+                python_path=eval_data.get("python_path"),
             ),
             deployment=DeploymentConfig(
                 branch=deploy_data.get("branch", "main"),
                 auto_merge=_flag(deploy_data.get("auto_merge", True), "deployment.auto_merge"),
+                invariants_json_path=deploy_data.get("invariants_json_path"),
+                invariants_txt_path=deploy_data.get("invariants_txt_path"),
             ),
         )
 

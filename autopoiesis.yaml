@@ -20,6 +20,8 @@ evaluation:
 deployment:
   branch: "main"
   auto_merge: false
+  invariants_json_path: "/opt/data/runtime/kibisis/active_invariants.json"
+  invariants_txt_path: "/opt/data/runtime/kibisis/active_invariants.txt"
 
 # AP-3 red-first review loop (autopoiesis redteam --target NAME <open|gate-findings|open-fix|gate-fix|continue|close|status>)
 redteam:

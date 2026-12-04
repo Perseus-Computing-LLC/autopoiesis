@@ -135,12 +135,55 @@ class SingleNodeReplacer(ast.NodeTransformer):
         return self.generic_visit(node)
 
 
+DEFAULT_MUTATION_ENV_STRIP: Tuple[str, ...] = (
+    "KIBISIS_PASSPHRASE",
+    "KIBISIS_PASSPHRASE_FILE",
+    "KIBISIS_SRC",
+    "CI",
+)
+
+
 class DifferentialMutationTester:
     """Applies mutation testing specifically to candidate diff delta lines."""
 
-    def __init__(self, sandbox_path: Path, test_command: str = "pytest -q"):
-        self.sandbox_path = sandbox_path
+    def __init__(
+        self,
+        sandbox_path: Path,
+        test_command: str = "pytest -q",
+        timeout_seconds: int = 45,
+        env_strip: Optional[List[str]] = None,
+        python_path: Optional[str] = None,
+        extra_test_commands: Optional[List[str]] = None,
+    ):
+        self.sandbox_path = Path(sandbox_path)
         self.test_command = test_command
+        self.timeout_seconds = timeout_seconds
+        self.env_strip = list(DEFAULT_MUTATION_ENV_STRIP) if env_strip is None else list(env_strip)
+        self.python_path = python_path
+        self.extra_test_commands = list(extra_test_commands) if extra_test_commands else []
+
+    def _build_env(self) -> Dict[str, str]:
+        strip = set(self.env_strip)
+        env = {k: v for k, v in os.environ.items() if k not in strip}
+        # no bytecode cache: a mutant has the size of the original and may be written within the same second,
+        # which is all a cached .pyc is checked against
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        existing_pp = env.get("PYTHONPATH", "")
+        if self.python_path:
+            pp_path = Path(self.python_path)
+            entry = str(pp_path if pp_path.is_absolute() else (self.sandbox_path / pp_path))
+        else:
+            entry = str(self.sandbox_path)
+        env["PYTHONPATH"] = f"{entry}:{existing_pp}" if existing_pp else entry
+        return env
+
+    @staticmethod
+    def _normalize_command(cmd: str) -> str:
+        if cmd == "pytest":
+            return f"{sys.executable} -m pytest"
+        if cmd.startswith("pytest "):
+            return f"{sys.executable} -m {cmd}"
+        return cmd
 
     def get_diff_lines(self, target_files: List[str]) -> Dict[Path, Set[int]]:
         """Parse git diff to extract modified line numbers per file."""
@@ -177,22 +220,25 @@ class DifferentialMutationTester:
             diff_lines[file_path] = lines
         return diff_lines
 
-    def run_tests(self, timeout_seconds: int = 45) -> bool:
-        """Run test command in sandbox. Returns True if tests pass (exit 0)."""
-        env = os.environ.copy()
-        # no bytecode cache: a mutant has the size of the original and may be written within the same second,
-        # which is all a cached .pyc is checked against
-        env["PYTHONDONTWRITEBYTECODE"] = "1"
-        res = subprocess.run(
-            self.test_command,
-            shell=True,
-            cwd=str(self.sandbox_path),
-            capture_output=True,
-            text=True,
-            timeout=timeout_seconds,
-            env=env,
-        )
-        return res.returncode == 0
+    def run_tests(self, timeout_seconds: Optional[int] = None) -> bool:
+        """Run test command(s) in sandbox. Returns True if all pass (exit 0)."""
+        timeout = self.timeout_seconds if timeout_seconds is None else timeout_seconds
+        env = self._build_env()
+        commands = [self.test_command, *self.extra_test_commands]
+        for raw_cmd in commands:
+            cmd = self._normalize_command(raw_cmd)
+            res = subprocess.run(
+                cmd,
+                shell=True,
+                cwd=str(self.sandbox_path),
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                env=env,
+            )
+            if res.returncode != 0:
+                return False
+        return True
 
     def evaluate(self, target_files: List[str], max_mutants: int = 50) -> MutationKillResult:
         # A mutant is "killed" when the tests fail on it. That only means something if they pass without it.

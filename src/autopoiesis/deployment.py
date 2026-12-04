@@ -6,18 +6,26 @@ import abc
 import datetime
 import hashlib
 import json
+import math
 import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
-from autopoiesis.models import MutationProposal, ParetoVerdict, PromotionReceipt
+from autopoiesis.models import FailureCluster, MutationProposal, ParetoVerdict, PromotionReceipt
 
 # Optional integration with Argus append-only audit ledger. The package is used when it is installed, or when
 # its source directory is named explicitly (GitPromotionManager(argus_src=...) or AUTOPOIESIS_ARGUS_SRC).
 # No location is built in.
 ARGUS_SRC_ENV = "AUTOPOIESIS_ARGUS_SRC"
+
+# Statuses excluded from prompt assembly (active_invariants.txt).
+# Note: in Telarch's live active_invariants.json, "graduated" denotes an active prompt-level
+# rule that graduated from candidate -> active prompt injection; only "graduated_to_code"
+# (distilled into code) and "retired" are evicted from prompt assembly.
+_EVICTED_STATUSES = frozenset({"graduated_to_code", "retired"})
 
 
 def _argus_importable(argus_src: Optional[Path] = None) -> bool:
@@ -49,12 +57,86 @@ def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess:
     return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True)
 
 
+def _atomic_write_text(path: Path, content: str) -> None:
+    """Atomically write UTF-8 text to `path` via a same-directory temporary file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _exact_match(
+    record: Dict[str, Any], mutation: MutationProposal, cluster: Optional[FailureCluster]
+) -> bool:
+    rec_id = str(record.get("id") or "").strip()
+    if not rec_id:
+        return False
+    candidates = {mutation.cluster_id, f"invariant.{mutation.cluster_id}"}
+    if cluster is not None:
+        candidates.add(cluster.cluster_id)
+        if cluster.failure_class:
+            candidates.add(cluster.failure_class)
+    return rec_id in candidates
+
+
+def _signature_match(
+    record: Dict[str, Any], mutation: MutationProposal, cluster: Optional[FailureCluster]
+) -> bool:
+    rec_id = str(record.get("id") or "").strip()
+    if not rec_id:
+        return False
+    rec_id_lower = rec_id.lower()
+    rationale_lower = (mutation.rationale or "").lower()
+    if rec_id_lower in rationale_lower:
+        return True
+
+    if cluster is not None:
+        tool = (cluster.tool or "").strip().lower()
+        if not tool:
+            return False
+        if rec_id_lower == tool:
+            return True
+        if rec_id_lower.startswith(f"{tool}."):
+            suffix = rec_id_lower[len(tool) + 1 :]
+            phrase = suffix.replace("_", " ").replace("-", " ").strip()
+            haystack = f"{cluster.template or ''} {cluster.failure_class or ''} {mutation.rationale or ''}".lower()
+            if phrase and phrase in haystack:
+                return True
+            content_lower = str(record.get("content") or "").lower()
+            # Match distinctive words from suffix against both cluster template and content
+            words = [w for w in phrase.split() if len(w) >= 3]
+            if words and all(w in haystack for w in words):
+                return True
+            if cluster.template:
+                tmpl_words = [
+                    w.strip(":'\"(),.")
+                    for w in cluster.template.lower().split()
+                    if not w.startswith("<") and len(w.strip(":'\"(),.")) >= 4
+                ]
+                if len(tmpl_words) >= 2 and sum(1 for w in tmpl_words if w in content_lower) >= 2:
+                    return True
+    return False
+
+
 class DeploymentManager(abc.ABC):
     """Abstract interface for promoting Pareto-dominant mutations into production."""
 
     @abc.abstractmethod
     def promote_mutation(
-        self, mutation: MutationProposal, verdict: ParetoVerdict
+        self,
+        mutation: MutationProposal,
+        verdict: ParetoVerdict,
+        cluster: Optional[FailureCluster] = None,
     ) -> PromotionReceipt:
         pass
 
@@ -68,11 +150,96 @@ class GitPromotionManager(DeploymentManager):
         release_branch: str = "main",
         ledger_path: Optional[Path] = None,
         argus_src: Optional[Path] = None,
+        invariants_json_path: Optional[Path] = None,
+        invariants_txt_path: Optional[Path] = None,
     ):
         self.repo_path = Path(repo_path).resolve()
         self.release_branch = release_branch
         self.ledger_path = Path(ledger_path).resolve() if ledger_path else None
         self.argus_src = Path(argus_src) if argus_src else None
+        self.invariants_json_path = Path(invariants_json_path).resolve() if invariants_json_path else None
+        self.invariants_txt_path = Path(invariants_txt_path).resolve() if invariants_txt_path else None
+
+    def _evict_invariants(
+        self,
+        release_id: str,
+        commit_sha: str,
+        mutation: MutationProposal,
+        now_iso: str,
+        cluster: Optional[FailureCluster] = None,
+    ) -> Optional[Tuple[List[str], int]]:
+        """Graduate matching prompt invariants to code and regenerate active_invariants.txt.
+
+        Returns `(evicted_ids, reclaimed_tokens)` when `invariants_json_path` exists and is readable,
+        or `None` when no invariant store is configured/present (caller falls back to synthetic dividend).
+        """
+        if self.invariants_json_path is None or not self.invariants_json_path.is_file():
+            return None
+
+        raw = json.loads(self.invariants_json_path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            records = raw.get("active_invariants")
+            if not isinstance(records, list):
+                return ([], 0)
+        elif isinstance(raw, list):
+            records = raw
+        else:
+            return ([], 0)
+
+        dict_records = [r for r in records if isinstance(r, dict)]
+        matches = [r for r in dict_records if _exact_match(r, mutation, cluster)]
+        if not matches:
+            matches = [r for r in dict_records if _signature_match(r, mutation, cluster)]
+
+        evicted_ids: List[str] = []
+        reclaimed_tokens = 0
+        changed = False
+
+        for rec in matches:
+            current_status = str(rec.get("status") or "")
+            if current_status == "graduated_to_code":
+                # Idempotent: already graduated to code, preserve existing distillation metadata
+                continue
+            rec["status"] = "graduated_to_code"
+            rec["distilled"] = {
+                "release_id": release_id,
+                "commit_sha": commit_sha,
+                "at": now_iso,
+            }
+            evicted_ids.append(str(rec.get("id") or mutation.cluster_id))
+            content_text = str(rec.get("content") or "")
+            if content_text:
+                reclaimed_tokens += math.ceil(len(content_text) / 4)
+            changed = True
+
+        active_records = [
+            r for r in dict_records if str(r.get("status") or "") not in _EVICTED_STATUSES
+        ]
+
+        if changed:
+            if isinstance(raw, dict):
+                if "included_count" in raw:
+                    raw["included_count"] = len(active_records)
+                if "tokens_consumed" in raw and isinstance(raw["tokens_consumed"], int):
+                    raw["tokens_consumed"] = max(0, raw["tokens_consumed"] - reclaimed_tokens)
+            _atomic_write_text(self.invariants_json_path, json.dumps(raw, indent=2) + "\n")
+
+        if self.invariants_txt_path is not None:
+            lines = [
+                f"- {r['content']}"
+                for r in active_records
+                if isinstance(r.get("content"), str) and r["content"].strip()
+            ]
+            txt_content = ("\n".join(lines) + "\n") if lines else ""
+            existing_txt = (
+                self.invariants_txt_path.read_text(encoding="utf-8")
+                if self.invariants_txt_path.is_file()
+                else None
+            )
+            if changed or existing_txt != txt_content:
+                _atomic_write_text(self.invariants_txt_path, txt_content)
+
+        return (evicted_ids, reclaimed_tokens)
 
     def _record_attestation(
         self,
@@ -81,6 +248,7 @@ class GitPromotionManager(DeploymentManager):
         mutation: MutationProposal,
         verdict: ParetoVerdict,
         now_iso: str,
+        reclaimed_tokens: int,
     ) -> Optional[int]:
         """Record SHA-256 tamper-evident attestation event in Argus ledger and write local card."""
         seq: Optional[int] = None
@@ -97,7 +265,7 @@ class GitPromotionManager(DeploymentManager):
                     "commit_sha": str(commit_sha),
                     "cluster_id": str(mutation.cluster_id),
                     "proposal_id": str(mutation.proposal_id),
-                    "reclaimed_tokens": int(verdict.reclaimed_prompt_tokens),
+                    "reclaimed_tokens": int(reclaimed_tokens),
                     "zero_regression": "true" if verdict.zero_regression else "false",
                     "defect_eliminated": "true" if verdict.defect_eliminated else "false",
                 }
@@ -124,7 +292,7 @@ class GitPromotionManager(DeploymentManager):
                 "cluster_id": mutation.cluster_id,
                 "proposal_id": mutation.proposal_id,
                 "created_at": now_iso,
-                "reclaimed_tokens": verdict.reclaimed_prompt_tokens,
+                "reclaimed_tokens": reclaimed_tokens,
                 "zero_regression": verdict.zero_regression,
                 "defect_eliminated": verdict.defect_eliminated,
                 "argus_receipt_seq": seq,
@@ -185,12 +353,15 @@ class GitPromotionManager(DeploymentManager):
             raise PromotionError(f"after {how}, {self.release_branch} does not point at {commit_sha[:8]}")
 
     def promote_mutation(
-        self, mutation: MutationProposal, verdict: ParetoVerdict
+        self,
+        mutation: MutationProposal,
+        verdict: ParetoVerdict,
+        cluster: Optional[FailureCluster] = None,
     ) -> PromotionReceipt:
-        """Commit the candidate, fast-forward the release branch to it, then attest.
+        """Commit the candidate, fast-forward the release branch to it, distill invariants, then attest.
 
-        Raises PromotionError when the commit is not on the release branch afterwards; in that case no ledger
-        event, no attestation card and no receipt exist.
+        Raises PromotionError when the commit is not on the release branch afterwards; in that case no
+        invariant eviction, no ledger event, no attestation card and no receipt exist.
         """
         if not verdict.is_pareto_dominant:
             raise ValueError(f"Cannot promote non-dominant candidate {mutation.proposal_id}")
@@ -221,13 +392,28 @@ class GitPromotionManager(DeploymentManager):
         now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
         release_id = f"rel_{commit_sha[:8]}"
 
-        # 3. Cryptographic attestation
+        # 3. Prompt Distillation Dividend (Harpe / Kibisis invariant eviction)
+        eviction = self._evict_invariants(
+            release_id=release_id,
+            commit_sha=commit_sha,
+            mutation=mutation,
+            now_iso=now_iso,
+            cluster=cluster,
+        )
+        if eviction is None:
+            distilled_ids = [f"invariant.{mutation.cluster_id}"]
+            reclaimed_tokens = verdict.reclaimed_prompt_tokens
+        else:
+            distilled_ids, reclaimed_tokens = eviction
+
+        # 4. Cryptographic attestation
         receipt_seq = self._record_attestation(
             release_id=release_id,
             commit_sha=commit_sha,
             mutation=mutation,
             verdict=verdict,
             now_iso=now_iso,
+            reclaimed_tokens=reclaimed_tokens,
         )
 
         receipt = PromotionReceipt(
@@ -236,7 +422,8 @@ class GitPromotionManager(DeploymentManager):
             merged_at=now_iso,
             pareto_verdict=verdict,
             promoted_artifacts=mutation.target_files,
-            distilled_prompt_invariants=[f"invariant.{mutation.cluster_id}"],
+            distilled_prompt_invariants=distilled_ids,
             audit_receipt_seq=receipt_seq,
+            reclaimed_prompt_tokens=reclaimed_tokens,
         )
         return receipt
