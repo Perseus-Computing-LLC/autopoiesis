@@ -367,7 +367,10 @@ def _normalize_pytest_cmd(cmd: str) -> str:
 
 
 def _prepare_pytest_command(
-    raw_cmd: str, worktree: Path, scratch_junit_path: Path
+    raw_cmd: str,
+    worktree: Path,
+    scratch_junit_path: Path,
+    ignore_paths: Optional[List[Path]] = None,
 ) -> Tuple[str, Optional[Path], bool]:
     """Rewrite a pytest command to emit JUnit XML and disable cacheprovider when safe."""
     cmd = _normalize_pytest_cmd(raw_cmd)
@@ -410,6 +413,11 @@ def _prepare_pytest_command(
     if junit_path is None:
         junit_path = scratch_junit_path
         extra.append(f"--junitxml={junit_path}")
+    for ig in ignore_paths or []:
+        ig_path = Path(ig)
+        if not ig_path.is_absolute():
+            ig_path = worktree / ig_path
+        extra.append(f"--ignore={ig_path}")
 
     if "--" in tokens:
         idx = tokens.index("--")
@@ -473,7 +481,9 @@ class SubprocessFitnessEvaluator(FitnessEvaluator):
         sub_env["PYTHONPATH"] = f"{entry}:{existing_pp}" if existing_pp else entry
         return sub_env
 
-    def _run_golden_suite(self, worktree: Path) -> Dict[str, Any]:
+    def _run_golden_suite(
+        self, worktree: Path, ignore_paths: Optional[List[Path]] = None
+    ) -> Dict[str, Any]:
         sub_env = self._build_env(worktree)
         golden_stdout = ""
         golden_error: Optional[str] = None
@@ -485,7 +495,7 @@ class SubprocessFitnessEvaluator(FitnessEvaluator):
         with tempfile.TemporaryDirectory(prefix="autopoiesis_junit_") as tmp_dir:
             scratch_junit = Path(tmp_dir) / "golden.xml"
             prepared_cmd, junit_path, _is_pytest = _prepare_pytest_command(
-                self.golden_test_cmd, worktree, scratch_junit
+                self.golden_test_cmd, worktree, scratch_junit, ignore_paths=ignore_paths
             )
             if junit_path is not None and junit_path.exists():
                 try:
@@ -640,8 +650,12 @@ class SubprocessFitnessEvaluator(FitnessEvaluator):
             or any(_is_trivial_test_file(Path(p)) for p in synthetic_test_paths)
         )
 
-        # 1. Run Golden Test Suite (with JUnit XML parsing & isolated env)
-        golden = self._run_golden_suite(worktree)
+        # 1. Run Golden Test Suite (with JUnit XML parsing & isolated env; exclude synthetic tests)
+        golden_ignores: List[Path] = [Path(p) for p in synthetic_test_paths]
+        synth_dir = worktree / "tests" / "autopoiesis_synthetic"
+        if synth_dir.exists() and synth_dir not in golden_ignores:
+            golden_ignores.append(synth_dir)
+        golden = self._run_golden_suite(worktree, ignore_paths=golden_ignores)
         sub_env = golden["sub_env"]
 
         # 2. Run Synthetic Tests (isolated env, no bytecode or pytest cache pollution)
