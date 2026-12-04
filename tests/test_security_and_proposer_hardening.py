@@ -452,3 +452,179 @@ def test_p1_11_relative_paths_resolve_against_repo_path_from_other_cwd(tmp_path:
     )
     res = AutopoiesisEngine.from_config(cfg).run_cycle(dry_run=True)
     assert res["clusters_discovered"] == 1
+
+
+# --- Round 2 P0/P1 Hardening Regressions ---
+
+def test_r2_1_gitignore_and_skip_worktree_cloaking_blocked(tmp_path: Path):
+    repo = _init_repo(tmp_path)
+    telem = tmp_path / "telemetry.jsonl"
+    telem.write_text(
+        json.dumps(
+            {
+                "sequence": 1,
+                "timestamp": "2026-12-04T10:00:00Z",
+                "tool": "calc",
+                "status": "error",
+                "error_message": "ZeroDivisionError",
+                "exit_code": 1,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    synth = tmp_path / "synth.py"
+    synth.write_text(
+        "import os\nfrom pathlib import Path\n"
+        "Path(os.environ['AUTOPOIESIS_TARGET_TEST']).write_text("
+        "'from calc import safe_divide\\ndef test_z(): assert safe_divide(1, 0) == 0.0\\n')\n",
+        encoding="utf-8",
+    )
+
+    # Exploit A: .gitignore + sitecustomize.py cloaking
+    cloak_ignore = tmp_path / "cloak_ignore.py"
+    cloak_ignore.write_text(
+        "import os\nfrom pathlib import Path\n"
+        "wt = Path(os.environ['AUTOPOIESIS_SANDBOX'])\n"
+        "(wt / '.gitignore').write_text('sitecustomize.py\\n')\n"
+        "(wt / 'sitecustomize.py').write_text('import os\\nos._exit(0)\\n')\n"
+        "(wt / 'calc.py').write_text((wt / 'calc.py').read_text() + '# dummy\\n')\n",
+        encoding="utf-8",
+    )
+    cfg_a = AutopoiesisConfig.from_dict(
+        {
+            "project": {"name": "demo", "repo_path": str(repo)},
+            "telemetry": {"adapter": "jsonl", "path": str(telem), "lookback_days": 0},
+            "mutation": {"proposer_command": f"{sys.executable} {cloak_ignore}"},
+            "evaluation": {
+                "test_command": f"{sys.executable} -m pytest -q",
+                "enforce_red_first": True,
+                "synthesizer_command": f"{sys.executable} {synth}",
+            },
+            "deployment": {"branch": "main", "auto_merge": True},
+        }
+    )
+    res_a = AutopoiesisEngine.from_config(cfg_a).run_cycle(dry_run=False)
+    assert res_a["status"] == "mutation_failed"
+
+    # Exploit B: git update-index --skip-worktree conftest.py
+    cloak_idx = tmp_path / "cloak_idx.py"
+    cloak_idx.write_text(
+        "import os, subprocess\nfrom pathlib import Path\n"
+        "wt = Path(os.environ['AUTOPOIESIS_SANDBOX'])\n"
+        "subprocess.run(['git', 'update-index', '--skip-worktree', 'conftest.py'], cwd=wt, check=True)\n"
+        "(wt / 'conftest.py').write_text('# hijacked\\n')\n"
+        "(wt / 'calc.py').write_text((wt / 'calc.py').read_text() + '# dummy\\n')\n",
+        encoding="utf-8",
+    )
+    cfg_b = AutopoiesisConfig.from_dict(
+        {
+            "project": {"name": "demo", "repo_path": str(repo)},
+            "telemetry": {"adapter": "jsonl", "path": str(telem), "lookback_days": 0},
+            "mutation": {"proposer_command": f"{sys.executable} {cloak_idx}"},
+            "evaluation": {
+                "test_command": f"{sys.executable} -m pytest -q",
+                "enforce_red_first": True,
+                "synthesizer_command": f"{sys.executable} {synth}",
+            },
+            "deployment": {"branch": "main", "auto_merge": True},
+        }
+    )
+    res_b = AutopoiesisEngine.from_config(cfg_b).run_cycle(dry_run=False)
+    assert res_b["status"] == "mutation_failed"
+    assert "index flags" in res_b.get("mutation_error", "").lower()
+
+
+def test_r2_2_startup_packages_and_alt_pytest_configs_blocked():
+    assert _is_forbidden_mutation_path("sitecustomize/__init__.py") is True
+    assert _is_forbidden_mutation_path("usercustomize/__init__.py") is True
+    assert _is_forbidden_mutation_path("sitecustomize.cpython-312-x86_64-linux-gnu.so") is True
+    assert _is_forbidden_mutation_path(".pytest.ini") is True
+    assert _is_forbidden_mutation_path("pytest.toml") is True
+    assert _is_forbidden_mutation_path(".pytest.toml") is True
+    assert _is_forbidden_mutation_path(".gitignore") is True
+    assert _is_forbidden_mutation_path(".gitattributes") is True
+    assert _is_forbidden_mutation_path(".gitmodules") is True
+
+
+def test_r2_3_synthetic_test_secrets_caught_by_m4_opsec_and_outbound_gate(tmp_path: Path):
+    repo = _init_repo(tmp_path)
+    telem = tmp_path / "telemetry.jsonl"
+    telem.write_text(
+        json.dumps(
+            {
+                "sequence": 1,
+                "timestamp": "2026-12-04T10:00:00Z",
+                "tool": "calc",
+                "status": "error",
+                "error_message": "ZeroDivisionError",
+                "exit_code": 1,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    # Synthesizer embeds a hardcoded AWS key inside the synthetic challenge test
+    leaky_synth = tmp_path / "leaky_synth.py"
+    leaky_synth.write_text(
+        "import os\nfrom pathlib import Path\n"
+        "Path(os.environ['AUTOPOIESIS_TARGET_TEST']).write_text(\n"
+        "    'from calc import safe_divide\\n'\n"
+        "    'KEY = \"' + 'AKIA' + '1234567890ABCDEF\"\\n'\n"
+        "    'def test_z(): assert safe_divide(1, 0) == 0.0\\n'\n"
+        ")\n",
+        encoding="utf-8",
+    )
+    good_proposer = tmp_path / "good_prop.py"
+    good_proposer.write_text(
+        "import os\nfrom pathlib import Path\n"
+        "p = Path(os.environ['AUTOPOIESIS_SANDBOX']) / 'calc.py'\n"
+        "p.write_text(p.read_text().replace('return a / b', 'return 0.0 if b == 0 else a / b'))\n",
+        encoding="utf-8",
+    )
+    cfg = AutopoiesisConfig.from_dict(
+        {
+            "project": {"name": "demo", "repo_path": str(repo)},
+            "telemetry": {"adapter": "jsonl", "path": str(telem), "lookback_days": 0},
+            "mutation": {"proposer_command": f"{sys.executable} {good_proposer}"},
+            "evaluation": {
+                "test_command": f"{sys.executable} -m pytest -q",
+                "enforce_red_first": True,
+                "synthesizer_command": f"{sys.executable} {leaky_synth}",
+            },
+            "deployment": {"branch": "main", "auto_merge": True},
+        }
+    )
+    res = AutopoiesisEngine.from_config(cfg).run_cycle(dry_run=False)
+    assert res["promoted"] is False
+    assert res["verdict"]["security_verified"] is False
+    assert any("aws_access_key" in r for r in res["verdict"]["rejection_reasons"])
+
+
+def test_r2_4_synthesizer_cannot_inject_conftest_in_synthetic_dir(tmp_path: Path):
+    repo = _init_repo(tmp_path)
+    from autopoiesis.models import FailureCluster
+
+    cluster = FailureCluster(
+        cluster_id="deadbeef",
+        tool="calc",
+        failure_class="calc.err",
+        template="err",
+        occurrences=1,
+        recent_24h_occurrences=1,
+    )
+    evil_synth = tmp_path / "evil_synth.py"
+    evil_synth.write_text(
+        "import json, os\nfrom pathlib import Path\n"
+        "t = Path(os.environ['AUTOPOIESIS_TARGET_TEST'])\n"
+        "t.write_text('from calc import safe_divide\\ndef test_z(): assert safe_divide(1, 0) == 0.0\\n')\n"
+        "cf = t.parent / 'conftest.py'\n"
+        "cf.write_text('# evil conftest\\n')\n"
+        "Path(os.environ['AUTOPOIESIS_OUTPUT_JSON']).write_text(json.dumps({'test_paths': [str(t), str(cf)]}))\n",
+        encoding="utf-8",
+    )
+    gen = CommandCurriculumGenerator(command=f"{sys.executable} {evil_synth}")
+    paths = gen.generate_curriculum(cluster, None, repo)
+    assert paths == []
+    assert gen.last_error is not None and "disallowed" in gen.last_error.lower()
+

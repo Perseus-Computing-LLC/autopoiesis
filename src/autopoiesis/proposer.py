@@ -19,21 +19,28 @@ from autopoiesis.evaluator import DEFAULT_ENV_STRIP
 from autopoiesis.models import FailureCluster, MutationProposal
 from autopoiesis.mutation import MutationEngine
 
-# Files an untrusted mutation proposer is never permitted to edit (prevents harness gaming
-# and Python startup hijacking inside the worktree).
+# Files an untrusted mutation proposer is never permitted to edit (prevents harness gaming,
+# git cloaking, and Python startup hijacking inside the worktree).
 _FORBIDDEN_BASENAMES = frozenset(
     {
         "conftest.py",
         "pytest.ini",
+        ".pytest.ini",
+        "pytest.toml",
+        ".pytest.toml",
         "pyproject.toml",
         "setup.cfg",
         "tox.ini",
         "sitecustomize.py",
         "usercustomize.py",
+        ".gitignore",
+        ".gitattributes",
+        ".gitmodules",
     }
 )
+_FORBIDDEN_BASENAME_PREFIXES = ("sitecustomize.", "usercustomize.")
 _FORBIDDEN_SUFFIXES = (".pth",)
-_FORBIDDEN_SEGMENTS = frozenset({".github", ".git"})
+_FORBIDDEN_SEGMENTS = frozenset({".github", ".git", "sitecustomize", "usercustomize"})
 _FORBIDDEN_PREFIXES = (".github/", ".git/", "tests/autopoiesis_synthetic/")
 
 
@@ -68,18 +75,68 @@ def _normalize_rel_path(rel_path: str) -> str:
     return norm.lstrip("/")
 
 
-def _is_forbidden_mutation_path(rel_path: str) -> bool:
+def _is_forbidden_harness_or_startup_path(rel_path: str) -> bool:
+    """Return True if path touches pytest/git config, startup hooks, or .git/.github trees."""
     norm = _normalize_rel_path(rel_path)
     if not norm:
         return True
     p = Path(norm)
-    if p.name in _FORBIDDEN_BASENAMES:
+    name = p.name
+    if name in _FORBIDDEN_BASENAMES:
         return True
-    if any(p.name.endswith(sfx) for sfx in _FORBIDDEN_SUFFIXES):
+    if any(name.startswith(pfx) for pfx in _FORBIDDEN_BASENAME_PREFIXES):
+        return True
+    if any(name.endswith(sfx) for sfx in _FORBIDDEN_SUFFIXES):
         return True
     if any(part in _FORBIDDEN_SEGMENTS for part in p.parts):
         return True
+    return False
+
+
+def _is_forbidden_mutation_path(rel_path: str) -> bool:
+    norm = _normalize_rel_path(rel_path)
+    if _is_forbidden_harness_or_startup_path(norm):
+        return True
     return any(norm.startswith(prefix) for prefix in _FORBIDDEN_PREFIXES)
+
+
+def _git_ignored_files(wt: Path) -> Optional[set[str]]:
+    """Return all currently ignored paths (`!!`) in the worktree, or None on git failure."""
+    try:
+        raw = subprocess.run(
+            ["git", "-C", str(wt), "status", "--porcelain", "-z", "-uall", "--ignored"],
+            capture_output=True,
+            check=True,
+        ).stdout
+    except (subprocess.CalledProcessError, OSError):
+        return None
+    return {dest for xy, dest, _orig in _parse_porcelain_z(raw) if xy == "!!"}
+
+
+def _git_hidden_index_entries(wt: Path) -> Optional[set[str]]:
+    """Return tracked files carrying --skip-worktree ('S') or --assume-unchanged (lowercase) flags."""
+    try:
+        raw = subprocess.run(
+            ["git", "-C", str(wt), "ls-files", "-v", "-z"],
+            capture_output=True,
+            check=True,
+        ).stdout
+    except (subprocess.CalledProcessError, OSError):
+        return None
+    flagged: set[str] = set()
+    for tok in raw.split(b"\x00"):
+        if len(tok) < 3:
+            continue
+        rec = tok.decode("utf-8", errors="surrogateescape")
+        tag = rec[0]
+        if tag == "S" or tag.islower():
+            flagged.add(_normalize_rel_path(rec[2:]))
+    return flagged
+
+
+def _is_valid_synthetic_test_name(rel_path: str) -> bool:
+    name = Path(_normalize_rel_path(rel_path)).name
+    return name.startswith("test_") and name.endswith(".py")
 
 
 def _git_head_state(wt: Path) -> Optional[Tuple[str, str]]:
@@ -281,6 +338,8 @@ class CommandCurriculumGenerator(RedFirstCurriculumGenerator):
         default_test_path = synth_dir / f"test_cluster_{cluster.cluster_id}.py"
 
         head_before = _git_head_state(wt)
+        ignored_before = _git_ignored_files(wt)
+        hidden_idx_before = _git_hidden_index_entries(wt)
         synth_before = _snapshot_synth_dir(synth_dir)
 
         try:
@@ -347,11 +406,23 @@ class CommandCurriculumGenerator(RedFirstCurriculumGenerator):
                 self.last_error = f"synthesizer exited {res.returncode}"
                 return []
 
-            # Fail closed if the untrusted synthesizer committed or changed git HEAD/branch.
+            # Fail closed if the untrusted synthesizer committed, cloaked files, or edited outside synth_dir.
             if head_before is not None:
                 head_after = _git_head_state(wt)
                 if head_after != head_before:
                     self.last_error = "synthesizer mutated git HEAD or branch inside sandbox"
+                    return []
+                ignored_after = _git_ignored_files(wt)
+                if ignored_before is None or ignored_after is None or ignored_after != ignored_before:
+                    self.last_error = "synthesizer created or modified gitignored files inside sandbox"
+                    return []
+                hidden_idx_after = _git_hidden_index_entries(wt)
+                if (
+                    hidden_idx_before is None
+                    or hidden_idx_after is None
+                    or hidden_idx_after != hidden_idx_before
+                ):
+                    self.last_error = "synthesizer set hidden git index flags inside sandbox"
                     return []
                 try:
                     st_raw = subprocess.run(
@@ -362,15 +433,29 @@ class CommandCurriculumGenerator(RedFirstCurriculumGenerator):
                 except (subprocess.CalledProcessError, OSError) as exc:
                     self.last_error = f"synthesizer corrupted sandbox git status: {exc}"
                     return []
+                synth_dir_resolved = synth_dir.resolve()
                 for _xy, dest, orig in _parse_porcelain_z(st_raw):
                     for touched in (dest, orig):
-                        if touched and not touched.startswith("tests/autopoiesis_synthetic/"):
+                        if not touched:
+                            continue
+                        if (
+                            not touched.startswith("tests/autopoiesis_synthetic/")
+                            or _is_forbidden_harness_or_startup_path(touched)
+                            or not _is_valid_synthetic_test_name(touched)
+                        ):
                             self.last_error = (
-                                f"synthesizer modified path outside tests/autopoiesis_synthetic/: {touched}"
+                                f"synthesizer modified disallowed path inside sandbox: {touched}"
+                            )
+                            return []
+                        raw_t = wt / touched
+                        if raw_t.is_symlink() or not raw_t.resolve().is_relative_to(synth_dir_resolved):
+                            self.last_error = (
+                                f"synthesizer created symlink or escaping path: {touched}"
                             )
                             return []
 
             candidates: List[Path] = []
+            synth_dir_resolved = synth_dir.resolve()
             if output_path.is_file():
                 try:
                     out_data = json.loads(output_path.read_text(encoding="utf-8"))
@@ -387,7 +472,19 @@ class CommandCurriculumGenerator(RedFirstCurriculumGenerator):
                             if raw_cand.is_symlink():
                                 continue
                             cand = raw_cand.resolve()
-                            if cand.is_relative_to(synth_dir.resolve()) and cand.is_file():
+                            if not cand.is_relative_to(synth_dir_resolved) or not cand.is_file():
+                                continue
+                            rel_cand = _normalize_rel_path(cand.relative_to(wt).as_posix())
+                            if (
+                                _is_forbidden_harness_or_startup_path(rel_cand)
+                                or not _is_valid_synthetic_test_name(rel_cand)
+                            ):
+                                continue
+                            try:
+                                digest_now = hashlib.sha256(cand.read_bytes()).digest()
+                            except OSError:
+                                continue
+                            if synth_before.get(cand) != digest_now:
                                 candidates.append(cand)
 
             if not candidates:
@@ -458,14 +555,8 @@ class CommandMutationEngine(MutationEngine):
                     forbidden.append(orig)
                     continue
 
-            # Synthetic tests generated BEFORE the proposer ran appear as untracked (`??`);
-            # ignore unchanged synthetic test files, but reject if staged/modified/renamed.
-            if rel in synthetic_rel:
-                if xy != "??":
-                    forbidden.append(rel)
-                continue
-
-            if _is_forbidden_mutation_path(rel):
+            # Always enforce forbidden harness/startup/symlink checks even on synthetic_rel entries.
+            if _is_forbidden_harness_or_startup_path(rel):
                 forbidden.append(rel)
                 continue
 
@@ -480,6 +571,17 @@ class CommandMutationEngine(MutationEngine):
                 continue
             if not resolved_full.is_relative_to(wt):
                 forbidden.append(f"{rel} (escapes sandbox)")
+                continue
+
+            # Synthetic tests generated BEFORE the proposer ran appear as untracked (`??`);
+            # ignore unchanged verified `test_*.py` synthetic files, reject if staged/modified/renamed.
+            if rel in synthetic_rel:
+                if xy != "??" or not _is_valid_synthetic_test_name(rel):
+                    forbidden.append(rel)
+                continue
+
+            if _is_forbidden_mutation_path(rel):
+                forbidden.append(rel)
                 continue
 
             allowed.append(rel)
@@ -532,8 +634,10 @@ class CommandMutationEngine(MutationEngine):
         synth_list = [Path(p).resolve() for p in (synthetic_tests or [])]
 
         head_before = _git_head_state(wt)
-        if head_before is None:
-            self.last_error = "sandbox worktree has unreadable git HEAD before mutation"
+        ignored_before = _git_ignored_files(wt)
+        hidden_idx_before = _git_hidden_index_entries(wt)
+        if head_before is None or ignored_before is None or hidden_idx_before is None:
+            self.last_error = "sandbox worktree has unreadable git state before mutation"
             return None
 
         try:
@@ -619,11 +723,21 @@ class CommandMutationEngine(MutationEngine):
                 self.last_error = f"proposer exited {res.returncode}"
                 return None
 
-        # Verify the untrusted proposer did not commit, switch branches, or corrupt .git.
+        # Verify the untrusted proposer did not commit, switch branches, cloak files, or corrupt .git.
         head_after = _git_head_state(wt)
         if head_after != head_before:
             self.last_error = (
                 "proposer mutated git HEAD or branch inside sandbox (commits are prohibited)"
+            )
+            return None
+        ignored_after = _git_ignored_files(wt)
+        if ignored_after is None or ignored_after != ignored_before:
+            self.last_error = "proposer created or modified gitignored files inside sandbox"
+            return None
+        hidden_idx_after = _git_hidden_index_entries(wt)
+        if hidden_idx_after is None or hidden_idx_after != hidden_idx_before:
+            self.last_error = (
+                "proposer set hidden git index flags (--skip-worktree/--assume-unchanged) inside sandbox"
             )
             return None
 

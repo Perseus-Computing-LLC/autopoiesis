@@ -714,8 +714,23 @@ class SubprocessFitnessEvaluator(FitnessEvaluator):
                 }
 
         # 4. OpSec Secret Scan & External Outbound Gate (M4)
+        # Include synthetic_test_paths because promotion commits all worktree files via `git add -A`.
+        opsec_targets: List[str] = list(mutation.target_files)
+        wt_resolved = worktree.resolve()
+        for sp in synthetic_test_paths:
+            sp_path = Path(sp)
+            if sp_path.is_symlink():
+                rel_sp = str(sp_path)
+            else:
+                try:
+                    rel_sp = sp_path.resolve().relative_to(wt_resolved).as_posix()
+                except ValueError:
+                    rel_sp = str(sp_path)
+            if rel_sp not in opsec_targets:
+                opsec_targets.append(rel_sp)
+
         secret_findings = scan_diff_for_secrets(
-            mutation.diff, worktree=worktree, target_files=mutation.target_files
+            mutation.diff, worktree=worktree, target_files=opsec_targets
         )
         opsec_passed = len(secret_findings) == 0
         outbound_gate_error: Optional[str] = None
@@ -723,7 +738,7 @@ class SubprocessFitnessEvaluator(FitnessEvaluator):
             gate_ok, outbound_gate_error = run_outbound_gate(
                 self.outbound_gate_cmd,
                 worktree=worktree,
-                target_files=mutation.target_files,
+                target_files=opsec_targets,
                 env=sub_env,
                 timeout_seconds=min(self.timeout_seconds, 60),
             )
