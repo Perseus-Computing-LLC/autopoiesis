@@ -219,6 +219,9 @@ def _parse_mutation_junit_counts(junit_path: Path) -> Optional[Tuple[int, int, i
     rank = {"passed": 0, "skipped": 1, "failed": 2, "error": 3}
     outcomes: Dict[str, str] = {}
     case_count = 0
+    raw_failures = 0
+    raw_errors = 0
+    raw_skipped = 0
     for case in root.iter("testcase"):
         case_count += 1
         classname = case.get("classname") or ""
@@ -228,6 +231,12 @@ def _parse_mutation_junit_counts(junit_path: Path) -> Optional[Tuple[int, int, i
         tid = f"{classname}::{name}" if classname else name
         outcome = "passed"
         for child in case:
+            if child.tag == "failure":
+                raw_failures += 1
+            elif child.tag == "error":
+                raw_errors += 1
+            elif child.tag == "skipped":
+                raw_skipped += 1
             kind = {"failure": "failed", "error": "error", "skipped": "skipped"}.get(child.tag)
             if kind and rank[kind] > rank[outcome]:
                 outcome = kind
@@ -248,14 +257,19 @@ def _parse_mutation_junit_counts(junit_path: Path) -> Optional[Tuple[int, int, i
             raw_t = s.get("tests")
             if raw_t is None:
                 return None
+            raw_f = s.get("failures")
+            raw_e = s.get("errors")
+            raw_sk = s.get("skipped")
             try:
                 t_val = int(raw_t)
-                f_val = int(s.get("failures") or 0)
-                e_val = int(s.get("errors") or 0)
-                sk_val = int(s.get("skipped") or 0)
+                f_val = 0 if raw_f is None else int(raw_f)
+                e_val = 0 if raw_e is None else int(raw_e)
+                sk_val = 0 if raw_sk is None else int(raw_sk)
             except ValueError:
                 return None
             if min(t_val, f_val, e_val, sk_val) < 0:
+                return None
+            if t_val > 0 and sum(1 for _ in s.iter("testcase")) == 0:
                 return None
             declared_total += t_val
             declared_failures += f_val
@@ -264,9 +278,9 @@ def _parse_mutation_junit_counts(junit_path: Path) -> Optional[Tuple[int, int, i
         if declared_total < case_count or (declared_total > 0 and case_count == 0):
             return None
         if (
-            (declared_failures > 0 and failed == 0)
-            or (declared_errors > 0 and error == 0)
-            or (declared_skipped > 0 and skipped == 0)
+            raw_failures < declared_failures
+            or raw_errors < declared_errors
+            or raw_skipped < declared_skipped
         ):
             return None
     return passed, failed, error, skipped

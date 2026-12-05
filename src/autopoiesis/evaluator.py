@@ -317,6 +317,9 @@ def _parse_junit_xml(junit_path: Path) -> Optional[Dict[str, Any]]:
     outcomes: Dict[str, Dict[str, str]] = {}
     total_time_ms = 0.0
     case_count = 0
+    raw_failures = 0
+    raw_errors = 0
+    raw_skipped = 0
 
     for case in root.iter("testcase"):
         case_count += 1
@@ -335,6 +338,12 @@ def _parse_junit_xml(junit_path: Path) -> Optional[Dict[str, Any]]:
 
         outcome, message = "passed", ""
         for child in case:
+            if child.tag == "failure":
+                raw_failures += 1
+            elif child.tag == "error":
+                raw_errors += 1
+            elif child.tag == "skipped":
+                raw_skipped += 1
             kind = {"failure": "failed", "error": "error", "skipped": "skipped"}.get(child.tag)
             if kind and _OUTCOME_RANK[kind] > _OUTCOME_RANK[outcome]:
                 outcome, message = kind, child.get("message") or ""
@@ -348,9 +357,8 @@ def _parse_junit_xml(junit_path: Path) -> Optional[Dict[str, Any]]:
 
     # Verify reported <testsuite> header totals are consistent with parsed <testcase> nodes.
     # Note: pytest >= 9.0 built-in subtests increments <testsuite tests="N"> per subtest
-    # without emitting separate <testcase> elements for passing subtests, so
-    # declared_total >= case_count is valid while declared_total < case_count or missing
-    # cases/failures/errors/skips are rejected fail-closed.
+    # without emitting separate <testcase> elements for passing subtests, while every
+    # <failure>/<error>/<skipped> child increments the suite header counter 1-for-1.
     suites = list(root.iter("testsuite")) if root.tag != "testsuite" else [root]
     if suites:
         declared_total = 0
@@ -361,14 +369,19 @@ def _parse_junit_xml(junit_path: Path) -> Optional[Dict[str, Any]]:
             raw_t = s.get("tests")
             if raw_t is None:
                 return None
+            raw_f = s.get("failures")
+            raw_e = s.get("errors")
+            raw_sk = s.get("skipped")
             try:
                 t_val = int(raw_t)
-                f_val = int(s.get("failures") or 0)
-                e_val = int(s.get("errors") or 0)
-                sk_val = int(s.get("skipped") or 0)
+                f_val = 0 if raw_f is None else int(raw_f)
+                e_val = 0 if raw_e is None else int(raw_e)
+                sk_val = 0 if raw_sk is None else int(raw_sk)
             except ValueError:
                 return None
             if min(t_val, f_val, e_val, sk_val) < 0:
+                return None
+            if t_val > 0 and sum(1 for _ in s.iter("testcase")) == 0:
                 return None
             declared_total += t_val
             declared_failures += f_val
@@ -377,9 +390,9 @@ def _parse_junit_xml(junit_path: Path) -> Optional[Dict[str, Any]]:
         if declared_total < case_count or (declared_total > 0 and case_count == 0):
             return None
         if (
-            (declared_failures > 0 and failed == 0)
-            or (declared_errors > 0 and error == 0)
-            or (declared_skipped > 0 and skipped == 0)
+            raw_failures < declared_failures
+            or raw_errors < declared_errors
+            or raw_skipped < declared_skipped
         ):
             return None
 

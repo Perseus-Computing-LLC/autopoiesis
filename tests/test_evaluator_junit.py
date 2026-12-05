@@ -214,3 +214,55 @@ def test_parse_junit_xml_accepts_pytest9_subtests_and_rejects_header_lies(tmp_pa
     assert _parse_junit_xml(hidden_err) is None
     assert _parse_mutation_junit_counts(hidden_err) is None
 
+    # Valid pytest XML with call failure + teardown error on same tid (must NOT false-reject)
+    call_fail_teardown_err = tmp_path / "call_fail_teardown_err.xml"
+    call_fail_teardown_err.write_text(
+        '<testsuite name="pytest" errors="1" failures="1" skipped="0" tests="3">'
+        '<testcase classname="t" name="test_a" time="0.01"><failure message="boom">fail</failure></testcase>'
+        '<testcase classname="t" name="test_a" time="0.01"><error message="teardown">err</error></testcase>'
+        '<testcase classname="t" name="test_b" time="0.01" />'
+        '</testsuite>',
+        encoding="utf-8",
+    )
+    parsed_mix = _parse_junit_xml(call_fail_teardown_err)
+    assert parsed_mix is not None
+    assert parsed_mix["passed"] == 1
+    assert parsed_mix["failed"] == 1
+    assert _parse_mutation_junit_counts(call_fail_teardown_err) == (1, 0, 1, 0)
+
+    # Partial omission (failures="2" with only 1 <failure> element) -> rejected fail-closed
+    partial_omit = tmp_path / "partial_omit.xml"
+    partial_omit.write_text(
+        '<testsuite name="pytest" errors="0" failures="2" skipped="0" tests="2">'
+        '<testcase classname="t" name="test_a" time="0.01"><failure message="boom">fail</failure></testcase>'
+        '<testcase classname="t" name="test_b" time="0.01" />'
+        '</testsuite>',
+        encoding="utf-8",
+    )
+    assert _parse_junit_xml(partial_omit) is None
+    assert _parse_mutation_junit_counts(partial_omit) is None
+
+    # Multi-suite with one empty suite claiming tests="5" -> rejected fail-closed
+    multi_empty = tmp_path / "multi_empty.xml"
+    multi_empty.write_text(
+        '<testsuites>'
+        '<testsuite name="s1" errors="0" failures="0" skipped="0" tests="5"></testsuite>'
+        '<testsuite name="s2" errors="0" failures="0" skipped="0" tests="1">'
+        '<testcase classname="t" name="test_ok" time="0.01" />'
+        '</testsuite></testsuites>',
+        encoding="utf-8",
+    )
+    assert _parse_junit_xml(multi_empty) is None
+    assert _parse_mutation_junit_counts(multi_empty) is None
+
+    # Malformed empty string attribute failures="" -> rejected fail-closed
+    empty_attr = tmp_path / "empty_attr.xml"
+    empty_attr.write_text(
+        '<testsuite name="pytest" errors="0" failures="" skipped="0" tests="1">'
+        '<testcase classname="t" name="test_ok" time="0.01" />'
+        '</testsuite>',
+        encoding="utf-8",
+    )
+    assert _parse_junit_xml(empty_attr) is None
+    assert _parse_mutation_junit_counts(empty_attr) is None
+
