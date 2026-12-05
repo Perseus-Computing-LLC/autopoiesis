@@ -18,6 +18,8 @@ from autopoiesis.proposer import (
     CommandCurriculumGenerator,
     CommandMutationEngine,
     ProposerMemory,
+    _git_control_snapshot,
+    _git_head_state,
     snapshot_sandbox_for_evaluation,
     verify_sandbox_after_evaluation,
 )
@@ -227,6 +229,9 @@ class AutopoiesisEngine:
         branch_name = f"autopoiesis-eval-{target_cluster.cluster_id}"
         try:
             sandbox_path = self.worktree_manager.create_sandbox(branch_name)
+            is_git_sandbox = (Path(sandbox_path) / ".git").exists()
+            initial_head = _git_head_state(Path(sandbox_path)) if is_git_sandbox else None
+            initial_git_control = _git_control_snapshot(Path(sandbox_path)) if is_git_sandbox else None
 
             # 2b. BASELINE: Measure unpatched HEAD before curriculum and mutation
             baseline_report = self.fitness_evaluator.evaluate_baseline(sandbox_path)
@@ -250,21 +255,40 @@ class AutopoiesisEngine:
 
             # 3b. RED-FIRST VERIFICATION: Ensure challenge test fails on unpatched HEAD
             if self.enforce_red_first:
+                red_snap = (
+                    snapshot_sandbox_for_evaluation(sandbox_path, [], synthetic_tests)
+                    if is_git_sandbox
+                    else None
+                )
                 is_red = self.curriculum_generator.verify_red_on_head(
                     synthetic_tests, sandbox_path
                 )
-                if not is_red:
+                red_tamper: Optional[str] = None
+                if is_git_sandbox:
+                    red_tamper = verify_sandbox_after_evaluation(sandbox_path, red_snap)
+                    if red_tamper is None and (
+                        initial_head is None or _git_head_state(Path(sandbox_path)) != initial_head
+                    ):
+                        red_tamper = "RED-first verification mutated sandbox git HEAD"
+                    if red_tamper is None and (
+                        initial_git_control is None
+                        or _git_control_snapshot(Path(sandbox_path)) != initial_git_control
+                    ):
+                        red_tamper = "RED-first verification tampered with git config/hooks metadata"
+                if red_tamper is not None or not is_red:
                     synth_err = getattr(self.curriculum_generator, "last_error", None)
-                    reason = (
-                        f"Curriculum synthesis failed ({synth_err})."
-                        if (not synthetic_tests and synth_err)
-                        else "Challenge test passed on unpatched HEAD (violates RED-first invariant)."
-                    )
+                    if red_tamper is not None:
+                        reason = f"M4 Sandbox Integrity Breach during RED-first verification: {red_tamper}"
+                    elif not synthetic_tests and synth_err:
+                        reason = f"Curriculum synthesis failed ({synth_err})."
+                    else:
+                        reason = "Challenge test passed on unpatched HEAD (violates RED-first invariant)."
                     report["status"] = "challenge_not_red_on_head"
                     report["verdict"] = {
                         "is_pareto_dominant": False,
                         "zero_regression": True,
                         "defect_eliminated": False,
+                        "security_verified": False if red_tamper is not None else True,
                         "rejection_reasons": [reason],
                         "reclaimed_tokens": 0,
                     }
@@ -337,7 +361,6 @@ class AutopoiesisEngine:
 
             # 5. EVALUATE: Multi-objective Pareto evaluation against unpatched baseline
             # Snapshot worktree state before running untrusted candidate code to block TOCTOU tampering.
-            is_git_sandbox = (Path(sandbox_path) / ".git").exists()
             eval_snap = (
                 snapshot_sandbox_for_evaluation(
                     sandbox_path, proposal.target_files, synthetic_tests
@@ -351,6 +374,14 @@ class AutopoiesisEngine:
                 if is_git_sandbox
                 else None
             )
+            if is_git_sandbox and toctou_err is None:
+                if initial_head is None or _git_head_state(Path(sandbox_path)) != initial_head:
+                    toctou_err = "sandbox git HEAD drifted from worktree creation baseline"
+                elif (
+                    initial_git_control is None
+                    or _git_control_snapshot(Path(sandbox_path)) != initial_git_control
+                ):
+                    toctou_err = "git config/hooks metadata drifted from worktree creation baseline"
             verdict = self.pareto_gate.evaluate_candidate(fitness, baseline_report=baseline_report)
             if toctou_err is not None:
                 verdict.is_pareto_dominant = False

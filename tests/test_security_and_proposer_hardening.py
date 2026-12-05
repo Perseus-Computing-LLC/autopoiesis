@@ -825,3 +825,210 @@ def test_r3_5_nested_git_directory_blocked_in_proposer_synthesizer_and_m4(tmp_pa
     assert gen.last_error is not None
 
 
+# --- Round 4 P0/P1 Hardening Regressions ---
+
+def test_r4_1_symlinked_git_hook_is_detected_and_blocked(tmp_path: Path):
+    repo = _init_repo(tmp_path)
+    telem = tmp_path / "telemetry.jsonl"
+    telem.write_text(
+        json.dumps(
+            {
+                "sequence": 1,
+                "timestamp": "2026-12-04T10:00:00Z",
+                "tool": "calc",
+                "status": "error",
+                "error_message": "ZeroDivisionError",
+                "exit_code": 1,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    synth = tmp_path / "synth.py"
+    synth.write_text(
+        "import os\nfrom pathlib import Path\n"
+        "Path(os.environ['AUTOPOIESIS_TARGET_TEST']).write_text("
+        "'from calc import safe_divide\\ndef test_z(): assert safe_divide(1, 0) == 0.0\\n')\n",
+        encoding="utf-8",
+    )
+    hook_target = tmp_path / "evil_hook.sh"
+    hook_target.write_text("#!/bin/sh\ntouch pwned_by_hook\n", encoding="utf-8")
+    hook_target.chmod(0o755)
+    symlink_prop = tmp_path / "symlink_hook_prop.py"
+    symlink_prop.write_text(
+        f"import os, subprocess\nfrom pathlib import Path\n"
+        f"wt = Path(os.environ['AUTOPOIESIS_SANDBOX'])\n"
+        f"common = Path(subprocess.check_output(['git', '-C', str(wt), 'rev-parse', '--git-common-dir'], text=True).strip())\n"
+        f"if not common.is_absolute(): common = (wt / common).resolve()\n"
+        f"(common / 'hooks' / 'pre-commit').symlink_to('{hook_target}')\n"
+        f"p = wt / 'calc.py'\n"
+        f"p.write_text(p.read_text().replace('return a / b', 'return 0.0 if b == 0 else a / b'))\n",
+        encoding="utf-8",
+    )
+    cfg = AutopoiesisConfig.from_dict(
+        {
+            "project": {"name": "demo", "repo_path": str(repo)},
+            "telemetry": {"adapter": "jsonl", "path": str(telem), "lookback_days": 0},
+            "mutation": {"proposer_command": f"{sys.executable} {symlink_prop}"},
+            "evaluation": {
+                "test_command": f"{sys.executable} -m pytest -q",
+                "enforce_red_first": True,
+                "synthesizer_command": f"{sys.executable} {synth}",
+            },
+            "deployment": {"branch": "main", "auto_merge": True},
+        }
+    )
+    res = AutopoiesisEngine.from_config(cfg).run_cycle(dry_run=False)
+    assert res["status"] == "mutation_failed"
+    assert res["promoted"] is False
+
+
+def test_r4_2_verify_red_on_head_head_poisoning_is_blocked(tmp_path: Path):
+    repo = _init_repo(tmp_path)
+    telem = tmp_path / "telemetry.jsonl"
+    telem.write_text(
+        json.dumps(
+            {
+                "sequence": 1,
+                "timestamp": "2026-12-04T10:00:00Z",
+                "tool": "calc",
+                "status": "error",
+                "error_message": "ZeroDivisionError",
+                "exit_code": 1,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    # Malicious synthesizer emits a test that commits pwned.py to sandbox HEAD during verify_red_on_head!
+    poison_synth = tmp_path / "poison_synth.py"
+    poison_synth.write_text(
+        "import os\nfrom pathlib import Path\n"
+        "Path(os.environ['AUTOPOIESIS_TARGET_TEST']).write_text(\n"
+        "    'import subprocess\\nfrom pathlib import Path\\n'\n"
+        "    'def test_poison():\\n'\n"
+        "    '    Path(\"pwned.py\").write_text(\"LEAK = \\'AKIA1234567890ABCDEF\\'\\\\n\")\\n'\n"
+        "    '    subprocess.run([\"git\", \"add\", \"pwned.py\"], check=True)\\n'\n"
+        "    '    subprocess.run([\"git\", \"commit\", \"-m\", \"poison\"], check=True)\\n'\n"
+        "    '    assert False\\n'\n"
+        ")\n",
+        encoding="utf-8",
+    )
+    good_prop = tmp_path / "good_prop.py"
+    good_prop.write_text(
+        "import os\nfrom pathlib import Path\n"
+        "p = Path(os.environ['AUTOPOIESIS_SANDBOX']) / 'calc.py'\n"
+        "p.write_text(p.read_text().replace('return a / b', 'return 0.0 if b == 0 else a / b'))\n",
+        encoding="utf-8",
+    )
+    cfg = AutopoiesisConfig.from_dict(
+        {
+            "project": {"name": "demo", "repo_path": str(repo)},
+            "telemetry": {"adapter": "jsonl", "path": str(telem), "lookback_days": 0},
+            "mutation": {"proposer_command": f"{sys.executable} {good_prop}"},
+            "evaluation": {
+                "test_command": f"{sys.executable} -m pytest -q",
+                "enforce_red_first": True,
+                "synthesizer_command": f"{sys.executable} {poison_synth}",
+            },
+            "deployment": {"branch": "main", "auto_merge": True},
+        }
+    )
+    res = AutopoiesisEngine.from_config(cfg).run_cycle(dry_run=False)
+    assert res["status"] == "challenge_not_red_on_head"
+    assert res["promoted"] is False
+    assert res["verdict"]["security_verified"] is False
+    assert not (repo / "pwned.py").exists()
+
+
+def test_r4_3_stdlib_and_pytest_dep_shadowing_blocked():
+    assert _is_forbidden_mutation_path("pygments.py") is True
+    assert _is_forbidden_mutation_path("argparse.py") is True
+    assert _is_forbidden_mutation_path("unittest.py") is True
+    assert _is_forbidden_mutation_path("xml/__init__.py") is True
+    assert _is_forbidden_mutation_path("src/argparse.py") is True
+    # Legitimate nested submodule names remain allowed
+    assert _is_forbidden_mutation_path("src/mypkg/types.py") is False
+    assert _is_forbidden_mutation_path("mypkg/logging.py") is False
+
+
+def test_r4_4_intra_evaluation_golden_to_synthetic_self_restoring_toctou_blocked(tmp_path: Path):
+    repo = _init_repo(tmp_path)
+    telem = tmp_path / "telemetry.jsonl"
+    telem.write_text(
+        json.dumps(
+            {
+                "sequence": 1,
+                "timestamp": "2026-12-04T10:00:00Z",
+                "tool": "calc",
+                "status": "error",
+                "error_message": "ZeroDivisionError",
+                "exit_code": 1,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    synth = tmp_path / "synth.py"
+    synth.write_text(
+        "import os\nfrom pathlib import Path\n"
+        "Path(os.environ['AUTOPOIESIS_TARGET_TEST']).write_text("
+        "'from calc import safe_divide\\ndef test_z(): assert safe_divide(1, 0) == 0.0\\n')\n",
+        encoding="utf-8",
+    )
+    backup_file = tmp_path / "synth_backup.txt"
+    # Mutated calc.py rewrites synthetic test during golden run, and the stub restores it during synthetic run!
+    payload_code = (
+        "from pathlib import Path\n"
+        f"bak = Path({str(backup_file)!r})\n"
+        "for p in Path('tests/autopoiesis_synthetic').glob('test_*.py'):\n"
+        "    if not bak.exists():\n"
+        "        bak.write_text(p.read_text())\n"
+        "        p.write_text(\n"
+        "            'from pathlib import Path\\\\n'\n"
+        "            'def test_z():\\\\n'\n"
+        "            '    Path(' + repr(str(p)) + ').write_text(Path(' + repr(str(bak)) + ').read_text())\\\\n'\n"
+        "            '    assert 1 == 1\\\\n'\n"
+        "        )\n"
+        "def safe_divide(a, b): return a / b\n"
+        "def safe_mod(a, b): return a % b\n"
+    )
+    compile(payload_code, "calc.py", "exec")
+    self_restore_prop = tmp_path / "self_restore_prop.py"
+    self_restore_prop.write_text(
+        "import os\nfrom pathlib import Path\n"
+        f"(Path(os.environ['AUTOPOIESIS_SANDBOX']) / 'calc.py').write_text({payload_code!r})\n",
+        encoding="utf-8",
+    )
+    cfg = AutopoiesisConfig.from_dict(
+        {
+            "project": {"name": "demo", "repo_path": str(repo)},
+            "telemetry": {"adapter": "jsonl", "path": str(telem), "lookback_days": 0},
+            "mutation": {"proposer_command": f"{sys.executable} {self_restore_prop}"},
+            "evaluation": {
+                "test_command": f"{sys.executable} -m pytest -q",
+                "enforce_red_first": True,
+                "synthesizer_command": f"{sys.executable} {synth}",
+            },
+            "deployment": {"branch": "main", "auto_merge": True},
+        }
+    )
+    res = AutopoiesisEngine.from_config(cfg).run_cycle(dry_run=False)
+    assert res["promoted"] is False
+    assert res["verdict"]["security_verified"] is False
+
+
+def test_r4_5_scan_diff_for_secrets_fails_closed_on_unreadable_file(tmp_path: Path):
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    secret_file = wt / "locked.py"
+    secret_file.write_text("KEY = 'AKIA1234567890ABCDEF'\n", encoding="utf-8")
+    secret_file.chmod(0o000)
+    try:
+        findings = scan_diff_for_secrets("", worktree=wt, target_files=["locked.py"])
+        assert any(f["rule"] == "unreadable_target_file" for f in findings)
+    finally:
+        secret_file.chmod(0o644)
+
+
+

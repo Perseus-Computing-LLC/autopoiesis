@@ -9,6 +9,7 @@ import json
 import os
 import shlex
 import subprocess
+import sys
 import tempfile
 import uuid
 from pathlib import Path
@@ -66,6 +67,25 @@ _FORBIDDEN_SEGMENTS = frozenset(
     }
 )
 _FORBIDDEN_PREFIXES = (".github/", ".git/", "tests/autopoiesis_synthetic/")
+# Top-level module/package names that would shadow stdlib or pytest runtime dependencies
+# when placed at the worktree root or under src/lib.
+_FORBIDDEN_TOPLEVEL_MODULES = frozenset(getattr(sys, "stdlib_module_names", frozenset())) | frozenset(
+    {
+        "pytest",
+        "_pytest",
+        "pluggy",
+        "iniconfig",
+        "pygments",
+        "packaging",
+        "colorama",
+        "tomli",
+        "exceptiongroup",
+        "py",
+        "sitecustomize",
+        "usercustomize",
+        "conftest",
+    }
+)
 _GIT_SAFE_CONFIG: Tuple[str, ...] = (
     "-c",
     "diff.external=",
@@ -108,7 +128,7 @@ def _normalize_rel_path(rel_path: str) -> str:
 
 
 def _is_forbidden_harness_or_startup_path(rel_path: str) -> bool:
-    """Return True if path touches pytest/git config, startup hooks, or .git/.github trees."""
+    """Return True if path touches pytest/git config, startup hooks, stdlib shadows, or .git/.github trees."""
     norm = _normalize_rel_path(rel_path)
     if not norm:
         return True
@@ -122,6 +142,20 @@ def _is_forbidden_harness_or_startup_path(rel_path: str) -> bool:
         return True
     if any(part in _FORBIDDEN_SEGMENTS for part in p.parts):
         return True
+    # Block top-level (or src/lib top-level) modules/packages shadowing Python stdlib or pytest deps.
+    parts = p.parts
+    if parts:
+        check_parts = parts[1:] if len(parts) >= 2 and parts[0] in ("src", "lib") else parts
+        if check_parts:
+            first = check_parts[0]
+            if len(check_parts) == 1:
+                stem = first.split(".", 1)[0]
+                if stem in _FORBIDDEN_TOPLEVEL_MODULES and (
+                    first.endswith((".py", ".pyc", ".pyo", ".so", ".pyd")) or "." not in first
+                ):
+                    return True
+            elif first in _FORBIDDEN_TOPLEVEL_MODULES:
+                return True
     return False
 
 
@@ -167,7 +201,11 @@ def _git_hidden_index_entries(wt: Path) -> Optional[set[str]]:
 
 
 def _git_control_snapshot(wt: Path) -> Optional[Dict[str, bytes]]:
-    """Snapshot sensitive git control files (shared config, info/*, hooks/*, worktree gitdir)."""
+    """Snapshot sensitive git control files (shared config, info/*, hooks/*, worktree gitdir).
+
+    Fails closed (returns None) if any inspected git control file or directory is a symlink
+    or unreadable, preventing symlinked hook injection (e.g. .git/hooks/pre-commit).
+    """
     try:
         common_raw = subprocess.run(
             ["git", *_GIT_SAFE_CONFIG, "-C", str(wt), "rev-parse", "--git-common-dir"],
@@ -196,6 +234,7 @@ def _git_control_snapshot(wt: Path) -> Optional[Dict[str, bytes]]:
     snap: Dict[str, bytes] = {}
     roots = [
         common_dir / "config",
+        common_dir / "info",
         common_dir / "info" / "exclude",
         common_dir / "info" / "attributes",
         git_dir / "config",
@@ -203,20 +242,33 @@ def _git_control_snapshot(wt: Path) -> Optional[Dict[str, bytes]]:
         wt / ".git",
     ]
     for p in roots:
-        if p.is_file() and not p.is_symlink():
+        if p.is_symlink():
+            return None
+        if p.is_file():
             try:
                 snap[str(p)] = hashlib.sha256(p.read_bytes()).digest()
             except OSError:
                 return None
 
-    hooks_dir = common_dir / "hooks"
-    if hooks_dir.is_dir():
-        for hp in sorted(hooks_dir.rglob("*")):
-            if hp.is_file() and not hp.is_symlink():
-                try:
-                    snap[str(hp)] = hashlib.sha256(hp.read_bytes()).digest()
-                except OSError:
+    for subdir in (common_dir / "hooks", common_dir / "info"):
+        if subdir.is_symlink():
+            return None
+        if not subdir.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(subdir, followlinks=False):
+            dp = Path(dirpath)
+            for dname in dirnames:
+                if (dp / dname).is_symlink():
                     return None
+            for fname in filenames:
+                hp = dp / fname
+                if hp.is_symlink():
+                    return None
+                if hp.is_file():
+                    try:
+                        snap[str(hp)] = hashlib.sha256(hp.read_bytes()).digest()
+                    except OSError:
+                        return None
     return snap
 
 
@@ -839,6 +891,7 @@ class CommandMutationEngine(MutationEngine):
         for rel in untracked_allowed:
             full = wt / rel
             if full.is_symlink() or not full.is_file():
+                forbidden.append(f"{rel} (non-regular untracked file)")
                 continue
             try:
                 raw_bytes = full.read_bytes()
@@ -850,7 +903,10 @@ class CommandMutationEngine(MutationEngine):
                 if udiff:
                     diff_parts.append(udiff)
             except OSError:
-                pass
+                forbidden.append(f"{rel} (unreadable)")
+
+        if forbidden:
+            return (allowed, forbidden, "")
 
         return (allowed, forbidden, "\n".join(diff_parts))
 

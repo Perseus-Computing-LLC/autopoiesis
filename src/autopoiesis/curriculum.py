@@ -37,18 +37,29 @@ class CurriculumGenerator(abc.ABC):
         if not test_paths:
             return False
 
-        strip = {"KIBISIS_PASSPHRASE", "KIBISIS_PASSPHRASE_FILE", "KIBISIS_SRC", "CI"}
+        strip = {"KIBISIS_PASSPHRASE", "KIBISIS_PASSPHRASE_FILE", "KIBISIS_SRC", "CI", "PYTHONSTARTUP"}
         sub_env = {k: v for k, v in os.environ.items() if k not in strip}
         sub_env["PYTHONDONTWRITEBYTECODE"] = "1"
+        sub_env["PYTHONSAFEPATH"] = "1"
         pp = str(head_path)
         if pythonpath:
             pp = f"{pp}:{pythonpath}"
-        existing_pp = sub_env.get("PYTHONPATH", "")
-        sub_env["PYTHONPATH"] = f"{pp}:{existing_pp}" if existing_pp else pp
+        existing_pp = sub_env.pop("PYTHONPATH", "")
+        sub_env["AUTOPOIESIS_TARGET_PYTHONPATH"] = f"{pp}:{existing_pp}" if existing_pp else pp
+
+        bootstrap = (
+            "import os, sys, pytest\n"
+            "tp = os.environ.get('AUTOPOIESIS_TARGET_PYTHONPATH', '')\n"
+            "if tp:\n"
+            "    for p in reversed(tp.split(os.pathsep)):\n"
+            "        if p and p not in sys.path:\n"
+            "            sys.path.insert(0, p)\n"
+            "sys.exit(pytest.main(sys.argv[1:]))\n"
+        )
 
         any_failed = False
         for tp in test_paths:
-            cmd = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", str(tp)]
+            cmd = [sys.executable, "-P", "-c", bootstrap, "-q", "-p", "no:cacheprovider", str(tp)]
             try:
                 res = subprocess.run(
                     cmd,

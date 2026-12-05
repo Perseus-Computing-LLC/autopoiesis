@@ -163,6 +163,7 @@ def scan_diff_for_secrets(
             try:
                 cand = raw_cand.resolve()
             except OSError:
+                _add_finding({"rule": "unreadable_target_file", "source": rel_norm, "line": 0})
                 continue
             if not cand.is_relative_to(wt_resolved):
                 _add_finding({"rule": "sandbox_path_escape", "source": rel_norm, "line": 0})
@@ -178,6 +179,7 @@ def scan_diff_for_secrets(
             try:
                 raw_bytes = cand.read_bytes()
             except OSError:
+                _add_finding({"rule": "unreadable_target_file", "source": rel_norm, "line": 0})
                 continue
             text = raw_bytes.decode("utf-8", errors="replace")
             for idx, line in enumerate(text.split("\n"), start=1):
