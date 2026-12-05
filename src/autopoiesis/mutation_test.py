@@ -160,12 +160,35 @@ _SAFE_MUTATION_PYTEST_BOOTSTRAP = (
     "        __import__(_mod)\n"
     "    except Exception:\n"
     "        pass\n"
+    "class _AutopoiesisPytestGuard:\n"
+    "    def __init__(self):\n"
+    "        self.collection_finished = False\n"
+    "        self.collected = 0\n"
+    "        self.completed = 0\n"
+    "        self.aborted = False\n"
+    "    def pytest_collection_finish(self, session):\n"
+    "        self.collection_finished = True\n"
+    "        self.collected = len(getattr(session, 'items', []) or [])\n"
+    "    def pytest_runtest_logfinish(self, nodeid, location):\n"
+    "        self.completed += 1\n"
+    "    def pytest_sessionfinish(self, session, exitstatus):\n"
+    "        if getattr(session, 'shouldstop', False) or getattr(session, 'shouldfail', False):\n"
+    "            self.aborted = True\n"
     "tp = os.environ.get('AUTOPOIESIS_TARGET_PYTHONPATH', '')\n"
     "if tp:\n"
     "    for p in reversed(tp.split(os.pathsep)):\n"
     "        if p and p not in sys.path:\n"
     "            sys.path.insert(0, p)\n"
-    "sys.exit(pytest.main(sys.argv[1:]))\n"
+    "_guard = _AutopoiesisPytestGuard()\n"
+    "_rc = int(pytest.main(sys.argv[1:], plugins=[_guard]))\n"
+    "if _rc == 0 and (\n"
+    "    not _guard.collection_finished\n"
+    "    or _guard.collected <= 0\n"
+    "    or _guard.completed < _guard.collected\n"
+    "    or _guard.aborted\n"
+    "):\n"
+    "    _rc = 2\n"
+    "sys.exit(_rc)\n"
 )
 
 
@@ -193,9 +216,13 @@ def _parse_mutation_junit_counts(junit_path: Path) -> Optional[Tuple[int, int, i
         return None
     rank = {"passed": 0, "skipped": 1, "failed": 2, "error": 3}
     outcomes: Dict[str, str] = {}
+    case_count = 0
     for case in root.iter("testcase"):
+        case_count += 1
         classname = case.get("classname") or ""
-        name = case.get("name") or ""
+        name = (case.get("name") or "").strip()
+        if not name:
+            return None
         tid = f"{classname}::{name}" if classname else name
         outcome = "passed"
         for child in case:
@@ -204,6 +231,19 @@ def _parse_mutation_junit_counts(junit_path: Path) -> Optional[Tuple[int, int, i
                 outcome = kind
         if tid not in outcomes or rank[outcome] > rank[outcomes[tid]]:
             outcomes[tid] = outcome
+    suites = list(root.iter("testsuite")) if root.tag != "testsuite" else [root]
+    if suites:
+        declared_total = 0
+        for s in suites:
+            raw_t = s.get("tests")
+            if raw_t is None:
+                return None
+            try:
+                declared_total += int(raw_t)
+            except ValueError:
+                return None
+        if declared_total != case_count:
+            return None
     passed = sum(1 for v in outcomes.values() if v == "passed")
     failed = sum(1 for v in outcomes.values() if v == "failed")
     error = sum(1 for v in outcomes.values() if v == "error")

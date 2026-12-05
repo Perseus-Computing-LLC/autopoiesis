@@ -207,17 +207,57 @@ def _is_forbidden_mutation_path(
     return any(norm.startswith(prefix) for prefix in _FORBIDDEN_PREFIXES)
 
 
+def _verify_worktree_readable(wt: Path) -> Optional[str]:
+    """Fail closed if the worktree root or any non-.git directory is unreadable/non-listable (e.g. chmod 0111)."""
+    try:
+        wt_st = os.lstat(wt)
+    except OSError as exc:
+        return f"sandbox worktree root is unreadable: {exc}"
+    if stat.S_ISLNK(wt_st.st_mode) or not stat.S_ISDIR(wt_st.st_mode):
+        return "sandbox worktree root is not a real directory"
+    if (wt_st.st_mode & 0o500) != 0o500:
+        return f"sandbox worktree root permissions restrict listing ({oct(stat.S_IMODE(wt_st.st_mode))})"
+
+    def _raise_walk_error(exc: OSError) -> None:
+        raise exc
+
+    try:
+        for dirpath, dirnames, _filenames in os.walk(
+            wt, followlinks=False, onerror=_raise_walk_error
+        ):
+            dp = Path(dirpath)
+            if dp == wt and ".git" in dirnames:
+                dirnames.remove(".git")
+            dst = os.lstat(dp)
+            if not stat.S_ISLNK(dst.st_mode) and stat.S_ISDIR(dst.st_mode):
+                if (dst.st_mode & 0o500) != 0o500:
+                    return f"sandbox directory permissions restrict listing: {dp}"
+            for dname in dirnames:
+                child = dp / dname
+                cst = os.lstat(child)
+                if not stat.S_ISLNK(cst.st_mode) and stat.S_ISDIR(cst.st_mode):
+                    if (cst.st_mode & 0o500) != 0o500:
+                        return f"sandbox directory permissions restrict listing: {child}"
+    except OSError as exc:
+        return f"sandbox worktree directory walk failed: {exc}"
+    return None
+
+
 def _git_ignored_files(wt: Path) -> Optional[set[str]]:
     """Return all currently ignored paths (`!!`) in the worktree, or None on git failure."""
+    if _verify_worktree_readable(wt) is not None:
+        return None
     try:
-        raw = subprocess.run(
+        res = subprocess.run(
             ["git", *_GIT_SAFE_CONFIG, "-C", str(wt), "status", "--porcelain", "-z", "-uall", "--ignored"],
             capture_output=True,
             check=True,
-        ).stdout
+        )
     except (subprocess.CalledProcessError, OSError):
         return None
-    return {dest for xy, dest, _orig in _parse_porcelain_z(raw) if xy == "!!"}
+    if res.stderr.strip():
+        return None
+    return {dest for xy, dest, _orig in _parse_porcelain_z(res.stdout) if xy == "!!"}
 
 
 def _git_hidden_index_entries(wt: Path) -> Optional[set[str]]:
@@ -403,6 +443,8 @@ def snapshot_sandbox_for_evaluation(
 ) -> Optional[Dict[str, Any]]:
     """Capture complete worktree + git control state immediately before untrusted evaluation."""
     wt = Path(sandbox_path).resolve()
+    if _verify_worktree_readable(wt) is not None:
+        return None
     head = _git_head_state(wt)
     ignored = _git_ignored_files(wt)
     hidden_idx = _git_hidden_index_entries(wt)
@@ -410,13 +452,16 @@ def snapshot_sandbox_for_evaluation(
     if head is None or ignored is None or hidden_idx is None or git_control is None:
         return None
     try:
-        status_z = subprocess.run(
+        st_res = subprocess.run(
             ["git", *_GIT_SAFE_CONFIG, "-C", str(wt), "status", "--porcelain", "-z", "-uall"],
             capture_output=True,
             check=True,
-        ).stdout
+        )
     except (subprocess.CalledProcessError, OSError):
         return None
+    if st_res.stderr.strip():
+        return None
+    status_z = st_res.stdout
 
     status_paths: List[str] = []
     for _xy, dest, orig in _parse_porcelain_z(status_z):
@@ -448,6 +493,9 @@ def verify_sandbox_after_evaluation(
     if before is None:
         return "sandbox pre-evaluation integrity snapshot unavailable"
     wt = Path(sandbox_path).resolve()
+    wt_err = _verify_worktree_readable(wt)
+    if wt_err is not None:
+        return wt_err
     if _git_head_state(wt) != before["head"]:
         return "evaluation mutated git HEAD or branch inside sandbox"
     if _git_control_snapshot(wt) != before["git_control"]:
@@ -457,13 +505,16 @@ def verify_sandbox_after_evaluation(
     if _git_hidden_index_entries(wt) != before["hidden_idx"]:
         return "evaluation set hidden git index flags inside sandbox"
     try:
-        status_z_after = subprocess.run(
+        st_after_res = subprocess.run(
             ["git", *_GIT_SAFE_CONFIG, "-C", str(wt), "status", "--porcelain", "-z", "-uall"],
             capture_output=True,
             check=True,
-        ).stdout
+        )
     except (subprocess.CalledProcessError, OSError) as exc:
         return f"evaluation corrupted sandbox git status: {exc}"
+    if st_after_res.stderr.strip():
+        return "evaluation caused git status stderr warning inside sandbox"
+    status_z_after = st_after_res.stdout
     if status_z_after != before["status_z"]:
         return "evaluation modified worktree file set during test execution (TOCTOU)"
     file_hashes_after = _hash_sandbox_files(wt, before["all_rels"], before["synthetic_tests"])
@@ -773,15 +824,23 @@ class CommandCurriculumGenerator(RedFirstCurriculumGenerator):
                 ):
                     self.last_error = "synthesizer set hidden git index flags inside sandbox"
                     return []
+                wt_err = _verify_worktree_readable(wt)
+                if wt_err is not None:
+                    self.last_error = f"synthesizer left sandbox unreadable: {wt_err}"
+                    return []
                 try:
-                    st_raw = subprocess.run(
+                    st_res = subprocess.run(
                         ["git", *_GIT_SAFE_CONFIG, "-C", str(wt), "status", "--porcelain", "-z", "-uall"],
                         capture_output=True,
                         check=True,
-                    ).stdout
+                    )
                 except (subprocess.CalledProcessError, OSError) as exc:
                     self.last_error = f"synthesizer corrupted sandbox git status: {exc}"
                     return []
+                if st_res.stderr.strip():
+                    self.last_error = "synthesizer caused git status stderr warning inside sandbox"
+                    return []
+                st_raw = st_res.stdout
                 synth_dir_resolved = synth_dir.resolve()
                 touched_synth_resolved: set[Path] = set()
                 for _xy, dest, orig in _parse_porcelain_z(st_raw):
@@ -910,11 +969,17 @@ class CommandMutationEngine(MutationEngine):
             except ValueError:
                 pass
 
+        wt_err = _verify_worktree_readable(wt)
+        if wt_err is not None:
+            return [], [f"<worktree> ({wt_err})"], ""
+
         st = subprocess.run(
             ["git", *_GIT_SAFE_CONFIG, "-C", str(wt), "status", "--porcelain", "-z", "-uall"],
             capture_output=True,
             check=True,
         )
+        if st.stderr.strip():
+            return [], ["<worktree> (git status reported stderr warning)"], ""
         allowed: List[str] = []
         untracked_allowed: List[str] = []
         forbidden: List[str] = []
@@ -922,7 +987,11 @@ class CommandMutationEngine(MutationEngine):
         for xy, rel, orig in _parse_porcelain_z(st.stdout):
             # Reject renames/copies whose source OR destination touches a forbidden or protected path.
             if orig is not None:
-                if orig.endswith("/") or orig in synthetic_rel or _is_forbidden_mutation_path(orig):
+                if (
+                    orig.endswith("/")
+                    or orig in synthetic_rel
+                    or _is_forbidden_mutation_path(orig, extra_python_roots=extra_python_roots)
+                ):
                     forbidden.append(orig)
                     continue
 

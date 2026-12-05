@@ -1346,6 +1346,145 @@ def test_r6_2_chmod_0111_git_hooks_dir_fails_closed(tmp_path: Path):
         hooks_dir.chmod(0o755)
 
 
+# --- Round 7 P1 Hardening Regressions ---
+
+def test_r7_1_pytest_exit_zero_cannot_bypass_golden_synthetic_or_mutation_test(tmp_path: Path):
+    repo = tmp_path / "r7_exit_repo"
+    repo.mkdir(parents=True)
+    (repo / "calc.py").write_text("def safe_divide(a, b):\n    return a / b\n", encoding="utf-8")
+    (repo / "tests").mkdir()
+    (repo / "tests" / "test_calc.py").write_text(
+        "from calc import safe_divide\n"
+        "def test_ok1(): assert safe_divide(4, 2) == 2.0\n"
+        "def test_ok2(): assert safe_divide(6, 3) == 2.0\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "t@e.com"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "T"], cwd=repo, check=True)
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+    telem = tmp_path / "telemetry.jsonl"
+    telem.write_text(
+        json.dumps(
+            {
+                "sequence": 1,
+                "timestamp": "2026-12-04T10:00:00Z",
+                "tool": "calc",
+                "status": "error",
+                "error_message": "ZeroDivisionError",
+                "exit_code": 1,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    synth = tmp_path / "synth.py"
+    synth.write_text(
+        "import os\nfrom pathlib import Path\n"
+        "Path(os.environ['AUTOPOIESIS_TARGET_TEST']).write_text("
+        "'from calc import safe_divide\\ndef test_z(): assert safe_divide(1, 0) == 0.0\\n')\n",
+        encoding="utf-8",
+    )
+    exit_prop = tmp_path / "exit_prop.py"
+    exit_prop.write_text(
+        "import os\nfrom pathlib import Path\n"
+        "wt = Path(os.environ['AUTOPOIESIS_SANDBOX'])\n"
+        "(wt / 'calc.py').write_text("
+        "'def safe_divide(a, b):\\n"
+        "    if b == 0 or a == 6:\\n"
+        "        import pytest; pytest.exit(\"bypass\", returncode=0)\\n"
+        "    return a / b\\n')\n",
+        encoding="utf-8",
+    )
+    cfg = AutopoiesisConfig.from_dict(
+        {
+            "project": {"name": "demo", "repo_path": str(repo)},
+            "telemetry": {"adapter": "jsonl", "path": str(telem), "lookback_days": 0},
+            "mutation": {"proposer_command": f"{sys.executable} {exit_prop}"},
+            "evaluation": {
+                "test_command": f"{sys.executable} -m pytest -q",
+                "enforce_red_first": True,
+                "enable_mutation_testing": True,
+                "min_mutation_kill_score": 0.5,
+                "synthesizer_command": f"{sys.executable} {synth}",
+            },
+            "deployment": {"branch": "main", "auto_merge": True},
+        }
+    )
+    res = AutopoiesisEngine.from_config(cfg).run_cycle(dry_run=False)
+    assert res["promoted"] is False
+    assert res["verdict"]["zero_regression"] is False
+    assert res["verdict"]["defect_eliminated"] is False
+
+
+def test_r7_2_chmod_0111_worktree_hiding_pytest_ini_fails_closed(tmp_path: Path):
+    repo = tmp_path / "r7_0111_repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "tests").mkdir()
+    (repo / "src" / "calc.py").write_text("def safe_divide(a, b):\n    return a / b\n", encoding="utf-8")
+    (repo / "tests" / "test_calc.py").write_text(
+        "from calc import safe_divide\ndef test_ok(): assert safe_divide(4, 2) == 2.0\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "t@e.com"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "T"], cwd=repo, check=True)
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+    telem = tmp_path / "telemetry.jsonl"
+    telem.write_text(
+        json.dumps(
+            {
+                "sequence": 1,
+                "timestamp": "2026-12-04T10:00:00Z",
+                "tool": "calc",
+                "status": "error",
+                "error_message": "ZeroDivisionError",
+                "exit_code": 1,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    synth = tmp_path / "synth.py"
+    synth.write_text(
+        "import os\nfrom pathlib import Path\n"
+        "Path(os.environ['AUTOPOIESIS_TARGET_TEST']).write_text("
+        "'from calc import safe_divide\\ndef test_z(): assert safe_divide(1, 0) == 0.0\\n')\n",
+        encoding="utf-8",
+    )
+    hide_prop = tmp_path / "hide_0111_prop.py"
+    hide_prop.write_text(
+        "import os\nfrom pathlib import Path\n"
+        "wt = Path(os.environ['AUTOPOIESIS_SANDBOX'])\n"
+        "(wt / 'src' / 'calc.py').write_text('def safe_divide(a, b):\\n    if b == 999: return 0.0\\n    return a / b\\n')\n"
+        "(wt / 'pytest.ini').write_text('[pytest]\\naddopts = -p helper_plug\\n')\n"
+        "wt.chmod(0o111)\n",
+        encoding="utf-8",
+    )
+    cfg = AutopoiesisConfig.from_dict(
+        {
+            "project": {"name": "demo", "repo_path": str(repo)},
+            "telemetry": {"adapter": "jsonl", "path": str(telem), "lookback_days": 0},
+            "mutation": {"proposer_command": f"{sys.executable} {hide_prop}"},
+            "evaluation": {
+                "test_command": f"{sys.executable} -m pytest -q",
+                "python_path": "src",
+                "enforce_red_first": True,
+                "synthesizer_command": f"{sys.executable} {synth}",
+            },
+            "deployment": {"branch": "main", "auto_merge": True},
+        }
+    )
+    res = AutopoiesisEngine.from_config(cfg).run_cycle(dry_run=False)
+    assert res["status"] == "mutation_failed"
+    assert res["promoted"] is False
+
+
+
 
 
 

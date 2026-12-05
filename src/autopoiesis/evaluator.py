@@ -321,7 +321,10 @@ def _parse_junit_xml(junit_path: Path) -> Optional[Dict[str, Any]]:
     for case in root.iter("testcase"):
         case_count += 1
         classname = case.get("classname") or ""
-        name = case.get("name") or ""
+        name = (case.get("name") or "").strip()
+        if not name:
+            # Pytest emits an unnamed <testcase time="..."/> sentinel on pytest.exit(..., returncode=0).
+            return None
         tid = f"{classname}::{name}" if classname else name
         raw_time = case.get("time")
         if raw_time is not None:
@@ -337,6 +340,21 @@ def _parse_junit_xml(junit_path: Path) -> Optional[Dict[str, Any]]:
                 outcome, message = kind, child.get("message") or ""
         if tid not in outcomes or _OUTCOME_RANK[outcome] > _OUTCOME_RANK[outcomes[tid]["outcome"]]:
             outcomes[tid] = {"outcome": outcome, "message": message}
+
+    # Verify reported <testsuite tests="N"> totals agree with parsed <testcase> nodes.
+    suites = list(root.iter("testsuite")) if root.tag != "testsuite" else [root]
+    if suites:
+        declared_total = 0
+        for s in suites:
+            raw_t = s.get("tests")
+            if raw_t is None:
+                return None
+            try:
+                declared_total += int(raw_t)
+            except ValueError:
+                return None
+        if declared_total != case_count:
+            return None
 
     passed = sum(1 for v in outcomes.values() if v["outcome"] == "passed")
     failed = sum(1 for v in outcomes.values() if v["outcome"] == "failed")
@@ -372,12 +390,35 @@ _SAFE_PYTEST_BOOTSTRAP = (
     "        __import__(_mod)\n"
     "    except Exception:\n"
     "        pass\n"
+    "class _AutopoiesisPytestGuard:\n"
+    "    def __init__(self):\n"
+    "        self.collection_finished = False\n"
+    "        self.collected = 0\n"
+    "        self.completed = 0\n"
+    "        self.aborted = False\n"
+    "    def pytest_collection_finish(self, session):\n"
+    "        self.collection_finished = True\n"
+    "        self.collected = len(getattr(session, 'items', []) or [])\n"
+    "    def pytest_runtest_logfinish(self, nodeid, location):\n"
+    "        self.completed += 1\n"
+    "    def pytest_sessionfinish(self, session, exitstatus):\n"
+    "        if getattr(session, 'shouldstop', False) or getattr(session, 'shouldfail', False):\n"
+    "            self.aborted = True\n"
     "tp = os.environ.get('AUTOPOIESIS_TARGET_PYTHONPATH', '')\n"
     "if tp:\n"
     "    for p in reversed(tp.split(os.pathsep)):\n"
     "        if p and p not in sys.path:\n"
     "            sys.path.insert(0, p)\n"
-    "sys.exit(pytest.main(sys.argv[1:]))\n"
+    "_guard = _AutopoiesisPytestGuard()\n"
+    "_rc = int(pytest.main(sys.argv[1:], plugins=[_guard]))\n"
+    "if _rc == 0 and (\n"
+    "    not _guard.collection_finished\n"
+    "    or _guard.collected <= 0\n"
+    "    or _guard.completed < _guard.collected\n"
+    "    or _guard.aborted\n"
+    "):\n"
+    "    _rc = 2\n"
+    "sys.exit(_rc)\n"
 )
 
 
@@ -852,15 +893,24 @@ class SubprocessFitnessEvaluator(FitnessEvaluator):
                 opsec_targets.append(rel_sp)
 
         if is_git_worktree:
-            from autopoiesis.proposer import _GIT_SAFE_CONFIG, _parse_porcelain_z
+            from autopoiesis.proposer import (
+                _GIT_SAFE_CONFIG,
+                _parse_porcelain_z,
+                _verify_worktree_readable,
+            )
 
+            wt_err = _verify_worktree_readable(worktree)
+            if wt_err is not None and toctou_breach is None:
+                toctou_breach = wt_err
             try:
-                st_raw = subprocess.run(
+                st_res = subprocess.run(
                     ["git", *_GIT_SAFE_CONFIG, "-C", str(worktree), "status", "--porcelain", "-z", "-uall"],
                     capture_output=True,
                     check=True,
-                ).stdout
-                for _xy, dest, orig in _parse_porcelain_z(st_raw):
+                )
+                if st_res.stderr.strip() and toctou_breach is None:
+                    toctou_breach = "git status reported stderr warning before OpSec scan"
+                for _xy, dest, orig in _parse_porcelain_z(st_res.stdout):
                     for dirty in (dest, orig):
                         if dirty and dirty not in opsec_targets:
                             opsec_targets.append(dirty)
