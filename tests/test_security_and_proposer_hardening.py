@@ -1484,6 +1484,37 @@ def test_r7_2_chmod_0111_worktree_hiding_pytest_ini_fails_closed(tmp_path: Path)
     assert res["promoted"] is False
 
 
+# --- Round 8 P1 Hardening Regression ---
+
+def test_r8_1_golden_pytest_missing_junit_fails_closed_and_guard_not_exposed_in_main(tmp_path: Path):
+    from autopoiesis.evaluator import SubprocessFitnessEvaluator
+
+    repo = _init_repo(tmp_path)
+    # 1. Verify _guard is not exposed on sys.modules["__main__"] during golden pytest execution.
+    (repo / "test_guard_hidden.py").write_text(
+        "import sys\n"
+        "def test_no_main_guard():\n"
+        "    assert not hasattr(sys.modules['__main__'], '_guard')\n",
+        encoding="utf-8",
+    )
+    evaluator = SubprocessFitnessEvaluator(golden_test_cmd=f"{sys.executable} -m pytest -q")
+    res_ok = evaluator._run_golden_suite(repo)
+    assert res_ok["golden_failed"] == 0
+    assert res_ok["golden_passed"] >= 2
+
+    # 2. Verify golden pytest fails closed when JUnit XML is suppressed/missing (-p no:junitxml).
+    evaluator_no_junit = SubprocessFitnessEvaluator(
+        golden_test_cmd=f"{sys.executable} -m pytest -q -p no:junitxml"
+    )
+    res_missing = evaluator_no_junit._run_golden_suite(repo)
+    assert res_missing["golden_passed"] == 0
+    assert res_missing["golden_failed"] == 1
+    assert res_missing["pass_rate"] == 0.0
+    assert res_missing["golden_error"] is not None
+    assert "junit" in res_missing["golden_error"].lower()
+
+
+
 
 
 

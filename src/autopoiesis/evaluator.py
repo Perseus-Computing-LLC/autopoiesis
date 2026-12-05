@@ -377,48 +377,50 @@ def _parse_junit_xml(junit_path: Path) -> Optional[Dict[str, Any]]:
 
 
 _SAFE_PYTEST_BOOTSTRAP = (
-    "import os, sys, pytest\n"
-    "for _mod in (\n"
-    "    'unittest', 'xml', 'xml.etree.ElementTree', 'difflib', 'argparse',\n"
-    "    'json', 're', 'inspect', 'traceback', 'doctest', 'faulthandler',\n"
-    "    'pdb', 'warnings', 'logging', 'pygments', 'pygments.lexers',\n"
-    "    'pygments.formatters', '_pytest.junitxml', '_pytest.unittest',\n"
-    "    '_pytest.doctest', '_pytest.assertion', '_pytest.terminal',\n"
-    "    '_pytest.python', '_pytest.runner', '_pytest.capture',\n"
-    "):\n"
-    "    try:\n"
-    "        __import__(_mod)\n"
-    "    except Exception:\n"
-    "        pass\n"
-    "class _AutopoiesisPytestGuard:\n"
-    "    def __init__(self):\n"
-    "        self.collection_finished = False\n"
-    "        self.collected = 0\n"
-    "        self.completed = 0\n"
-    "        self.aborted = False\n"
-    "    def pytest_collection_finish(self, session):\n"
-    "        self.collection_finished = True\n"
-    "        self.collected = len(getattr(session, 'items', []) or [])\n"
-    "    def pytest_runtest_logfinish(self, nodeid, location):\n"
-    "        self.completed += 1\n"
-    "    def pytest_sessionfinish(self, session, exitstatus):\n"
-    "        if getattr(session, 'shouldstop', False) or getattr(session, 'shouldfail', False):\n"
-    "            self.aborted = True\n"
-    "tp = os.environ.get('AUTOPOIESIS_TARGET_PYTHONPATH', '')\n"
-    "if tp:\n"
-    "    for p in reversed(tp.split(os.pathsep)):\n"
-    "        if p and p not in sys.path:\n"
-    "            sys.path.insert(0, p)\n"
-    "_guard = _AutopoiesisPytestGuard()\n"
-    "_rc = int(pytest.main(sys.argv[1:], plugins=[_guard]))\n"
-    "if _rc == 0 and (\n"
-    "    not _guard.collection_finished\n"
-    "    or _guard.collected <= 0\n"
-    "    or _guard.completed < _guard.collected\n"
-    "    or _guard.aborted\n"
-    "):\n"
-    "    _rc = 2\n"
-    "sys.exit(_rc)\n"
+    "def _autopoiesis_bootstrap():\n"
+    "    import os, sys, pytest\n"
+    "    for _mod in (\n"
+    "        'unittest', 'xml', 'xml.etree.ElementTree', 'difflib', 'argparse',\n"
+    "        'json', 're', 'inspect', 'traceback', 'doctest', 'faulthandler',\n"
+    "        'pdb', 'warnings', 'logging', 'pygments', 'pygments.lexers',\n"
+    "        'pygments.formatters', '_pytest.junitxml', '_pytest.unittest',\n"
+    "        '_pytest.doctest', '_pytest.assertion', '_pytest.terminal',\n"
+    "        '_pytest.python', '_pytest.runner', '_pytest.capture',\n"
+    "    ):\n"
+    "        try:\n"
+    "            __import__(_mod)\n"
+    "        except Exception:\n"
+    "            pass\n"
+    "    class _AutopoiesisPytestGuard:\n"
+    "        def __init__(self):\n"
+    "            self.collection_finished = False\n"
+    "            self.collected = 0\n"
+    "            self.completed = 0\n"
+    "            self.aborted = False\n"
+    "        def pytest_collection_finish(self, session):\n"
+    "            self.collection_finished = True\n"
+    "            self.collected = len(getattr(session, 'items', []) or [])\n"
+    "        def pytest_runtest_logfinish(self, nodeid, location):\n"
+    "            self.completed += 1\n"
+    "        def pytest_sessionfinish(self, session, exitstatus):\n"
+    "            if getattr(session, 'shouldstop', False) or getattr(session, 'shouldfail', False):\n"
+    "                self.aborted = True\n"
+    "    tp = os.environ.get('AUTOPOIESIS_TARGET_PYTHONPATH', '')\n"
+    "    if tp:\n"
+    "        for p in reversed(tp.split(os.pathsep)):\n"
+    "            if p and p not in sys.path:\n"
+    "                sys.path.insert(0, p)\n"
+    "    guard = _AutopoiesisPytestGuard()\n"
+    "    rc = int(pytest.main(sys.argv[1:], plugins=[guard]))\n"
+    "    if rc == 0 and (\n"
+    "        not guard.collection_finished\n"
+    "        or guard.collected <= 0\n"
+    "        or guard.completed < guard.collected\n"
+    "        or guard.aborted\n"
+    "    ):\n"
+    "        rc = 2\n"
+    "    sys.exit(rc)\n"
+    "_autopoiesis_bootstrap()\n"
 )
 
 
@@ -677,6 +679,14 @@ class SubprocessFitnessEvaluator(FitnessEvaluator):
                     golden_failed = 1
                     pass_rate = 0.0
                 latency_ms = wall_latency_ms
+        elif is_pytest:
+            # Fail closed if pytest produced no readable/valid JUnit XML (e.g., sentinel/aborted run).
+            golden_passed = 0
+            golden_failed = 1
+            pass_rate = 0.0
+            if golden_error is None:
+                golden_error = "missing or invalid JUnit XML report from pytest"
+            latency_ms = wall_latency_ms
         else:
             golden_passed = 1 if returncode == 0 else 0
             golden_failed = 0 if returncode == 0 else 1
