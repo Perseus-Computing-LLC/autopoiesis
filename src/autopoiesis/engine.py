@@ -133,6 +133,7 @@ class AutopoiesisEngine:
             outbound_gate_cmd=config.evaluation.outbound_gate_cmd,
             audit_ledger_path=_resolve_repo_rel(config.evaluation.audit_ledger_path),
             argus_src=_resolve_repo_rel(config.evaluation.argus_src),
+            audit_legacy_timestamps_before=config.evaluation.audit_legacy_timestamps_before,
         )
         pareto_gate = ParetoGate(
             max_allowed_latency_degradation_pct=config.evaluation.max_latency_degradation_pct,
@@ -414,6 +415,8 @@ class AutopoiesisEngine:
                 "rejection_reasons": verdict.rejection_reasons,
                 "reclaimed_tokens": verdict.reclaimed_prompt_tokens,
             }
+            if fitness.details.get("audit_chain") is not None:
+                report["audit_chain"] = fitness.details["audit_chain"]
 
             # 6. PROMOTE & DISTILL: If Pareto-dominant, merge and distill prompt rules
             if verdict.is_pareto_dominant and not dry_run and not self.auto_merge:

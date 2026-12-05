@@ -392,77 +392,119 @@ def _verify_structural_jsonl_chain(ledger_path: Path) -> Dict[str, Any]:
     }
 
 
+def _audit_chain_result(
+    *,
+    valid: bool,
+    verifier: str,
+    total_events: int = 0,
+    first_broken_sequence: Optional[int] = None,
+    legacy_timestamp_regressions: int = 0,
+    error_detail: Optional[str] = None,
+) -> Dict[str, Any]:
+    return {
+        "valid": valid,
+        "verifier": verifier,
+        "total_events": total_events,
+        "first_broken_sequence": first_broken_sequence,
+        "legacy_timestamp_regressions": legacy_timestamp_regressions,
+        "error_detail": error_detail,
+    }
+
+
 def verify_audit_chain(
     ledger_path: Path,
     argus_src: Optional[Path] = None,
+    legacy_timestamps_before: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Verify hash-chain continuity of a configured Argus audit ledger (fail-closed)."""
+    if legacy_timestamps_before is not None and (
+        isinstance(legacy_timestamps_before, bool)
+        or not isinstance(legacy_timestamps_before, int)
+        or legacy_timestamps_before < 1
+    ):
+        return _audit_chain_result(
+            valid=False,
+            verifier="preflight",
+            error_detail=(
+                f"invalid legacy_timestamps_before cutoff (must be >= 1): "
+                f"{legacy_timestamps_before!r}"
+            ),
+        )
     lp = Path(ledger_path)
     try:
         st = os.lstat(lp)
     except OSError as exc:
-        return {
-            "valid": False,
-            "verifier": "preflight",
-            "total_events": 0,
-            "first_broken_sequence": None,
-            "error_detail": f"ledger file unavailable: {exc}",
-        }
+        return _audit_chain_result(
+            valid=False,
+            verifier="preflight",
+            error_detail=f"ledger file unavailable: {exc}",
+        )
     if not stat.S_ISREG(st.st_mode):
-        return {
-            "valid": False,
-            "verifier": "preflight",
-            "total_events": 0,
-            "first_broken_sequence": None,
-            "error_detail": f"ledger path is not a regular file: {lp}",
-        }
+        return _audit_chain_result(
+            valid=False,
+            verifier="preflight",
+            error_detail=f"ledger path is not a regular file: {lp}",
+        )
     if st.st_size == 0:
-        return {
-            "valid": False,
-            "verifier": "preflight",
-            "total_events": 0,
-            "first_broken_sequence": None,
-            "error_detail": "audit ledger is empty (0 bytes); cannot verify chain continuity",
-        }
+        return _audit_chain_result(
+            valid=False,
+            verifier="preflight",
+            error_detail="audit ledger is empty (0 bytes); cannot verify chain continuity",
+        )
 
     argus_ok, argus_err = _try_import_argus(argus_src)
     if argus_err is not None:
-        return {
-            "valid": False,
-            "verifier": "argus_ledger",
-            "total_events": 0,
-            "first_broken_sequence": None,
-            "error_detail": argus_err,
-        }
+        return _audit_chain_result(
+            valid=False,
+            verifier="argus_ledger",
+            error_detail=argus_err,
+        )
 
     if argus_ok:
         try:
             from argus_ledger.ledger import AppendOnlyLedger  # type: ignore
 
-            rep = AppendOnlyLedger(str(lp)).verify_chain()
+            ledger_obj = AppendOnlyLedger(str(lp))
+            if legacy_timestamps_before is not None:
+                rep = ledger_obj.verify_chain(
+                    legacy_timestamps_before=legacy_timestamps_before
+                )
+            else:
+                rep = ledger_obj.verify_chain()
             total_events = int(getattr(rep, "total_events", 0))
             if total_events == 0:
-                return {
-                    "valid": False,
-                    "verifier": getattr(rep, "verifier", "argus_ledger"),
-                    "total_events": 0,
-                    "first_broken_sequence": None,
-                    "error_detail": "audit ledger is empty (0 events); cannot verify chain continuity",
-                }
-            return {
-                "valid": bool(rep.valid),
-                "verifier": getattr(rep, "verifier", "argus_ledger"),
-                "total_events": total_events,
-                "first_broken_sequence": getattr(rep, "first_broken_sequence", None),
-                "error_detail": getattr(rep, "error_detail", None),
-            }
+                return _audit_chain_result(
+                    valid=False,
+                    verifier=getattr(rep, "verifier", "argus_ledger"),
+                    error_detail="audit ledger is empty (0 events); cannot verify chain continuity",
+                )
+            return _audit_chain_result(
+                valid=bool(rep.valid),
+                verifier=getattr(rep, "verifier", "argus_ledger"),
+                total_events=total_events,
+                first_broken_sequence=getattr(rep, "first_broken_sequence", None),
+                legacy_timestamp_regressions=int(
+                    getattr(rep, "legacy_timestamp_regressions", 0) or 0
+                ),
+                error_detail=getattr(rep, "error_detail", None),
+            )
         except Exception as exc:
-            return {
-                "valid": False,
-                "verifier": "argus_ledger",
-                "total_events": 0,
-                "first_broken_sequence": None,
-                "error_detail": f"argus verifier exception: {exc}",
-            }
+            return _audit_chain_result(
+                valid=False,
+                verifier="argus_ledger",
+                error_detail=f"argus verifier exception: {exc}",
+            )
 
-    return _verify_structural_jsonl_chain(lp)
+    if legacy_timestamps_before is not None:
+        return _audit_chain_result(
+            valid=False,
+            verifier="argus_ledger",
+            error_detail=(
+                "legacy_timestamps_before requires argus_ledger "
+                "(install argus_ledger or configure argus_src / AUTOPOIESIS_ARGUS_SRC)"
+            ),
+        )
+
+    res = _verify_structural_jsonl_chain(lp)
+    res.setdefault("legacy_timestamp_regressions", 0)
+    return res

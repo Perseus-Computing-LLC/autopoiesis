@@ -51,9 +51,19 @@ class EvaluationConfig:
     outbound_gate_cmd: Optional[str] = None
     audit_ledger_path: Optional[str] = None
     argus_src: Optional[str] = None
+    audit_legacy_timestamps_before: Optional[int] = None
     synthesizer_command: Optional[str] = None
     synthesizer_timeout_seconds: int = 180
     synthesizer_env_passthrough: List[str] = dataclasses.field(default_factory=list)
+
+
+def _opt_pos_int(value: Any, key: str) -> Optional[int]:
+    """Validate an optional positive integer setting (>= 1, rejecting bools/strings/0/negatives)."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{key} must be a positive integer (>= 1) or null, got {value!r}")
+    return value
 
 
 def _flag(value: Any, key: str) -> bool:
@@ -130,6 +140,10 @@ class AutopoiesisConfig:
                 outbound_gate_cmd=eval_data.get("outbound_gate_cmd"),
                 audit_ledger_path=eval_data.get("audit_ledger_path"),
                 argus_src=eval_data.get("argus_src"),
+                audit_legacy_timestamps_before=_opt_pos_int(
+                    eval_data.get("audit_legacy_timestamps_before"),
+                    "evaluation.audit_legacy_timestamps_before",
+                ),
                 synthesizer_command=eval_data.get("synthesizer_command"),
                 synthesizer_timeout_seconds=int(eval_data.get("synthesizer_timeout_seconds", 180)),
                 synthesizer_env_passthrough=list(eval_data.get("synthesizer_env_passthrough") or []),
