@@ -565,6 +565,7 @@ class SubprocessFitnessEvaluator(FitnessEvaluator):
         outbound_gate_cmd: Optional[str] = None,
         audit_ledger_path: Optional[Path] = None,
         argus_src: Optional[Path] = None,
+        audit_legacy_timestamps_before: Optional[int] = None,
     ):
         self.golden_test_cmd = golden_test_cmd
         self.benchmark_cmd = benchmark_cmd
@@ -576,6 +577,7 @@ class SubprocessFitnessEvaluator(FitnessEvaluator):
         self.outbound_gate_cmd = outbound_gate_cmd
         self.audit_ledger_path = Path(audit_ledger_path) if audit_ledger_path else None
         self.argus_src = Path(argus_src) if argus_src else None
+        self.audit_legacy_timestamps_before = audit_legacy_timestamps_before
 
     def _build_env(self, worktree: Path) -> Dict[str, str]:
         strip = set(self.env_strip)
@@ -953,7 +955,9 @@ class SubprocessFitnessEvaluator(FitnessEvaluator):
         audit_chain_details: Optional[Dict[str, Any]] = None
         if self.audit_ledger_path is not None:
             audit_chain_details = verify_audit_chain(
-                self.audit_ledger_path, argus_src=self.argus_src
+                self.audit_ledger_path,
+                argus_src=self.argus_src,
+                legacy_timestamps_before=self.audit_legacy_timestamps_before,
             )
             audit_chain_valid = bool(audit_chain_details["valid"])
 

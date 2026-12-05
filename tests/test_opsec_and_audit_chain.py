@@ -216,3 +216,72 @@ def test_verify_audit_chain_and_evaluator_fail_closed_on_tampered_ledger(tmp_pat
     assert verdict.is_pareto_dominant is False
     assert verdict.security_verified is False
     assert any("Security failure" in r and "audit chain discontinuity" in r for r in verdict.rejection_reasons)
+
+
+def test_audit_legacy_timestamps_before_config_validation_and_forwarding(tmp_path: Path):
+    import pytest
+    from autopoiesis.config import AutopoiesisConfig
+
+    cfg = AutopoiesisConfig.from_dict(
+        {
+            "evaluation": {
+                "audit_ledger_path": "audit.jsonl",
+                "audit_legacy_timestamps_before": 34938,
+            }
+        }
+    )
+    assert cfg.evaluation.audit_legacy_timestamps_before == 34938
+
+    for bad in (-1, True, False, "34938", 1.5):
+        with pytest.raises(ValueError, match="audit_legacy_timestamps_before"):
+            AutopoiesisConfig.from_dict({"evaluation": {"audit_legacy_timestamps_before": bad}})
+
+    # Direct verify_audit_chain rejects invalid cutoffs fail-closed.
+    dummy = tmp_path / "dummy.jsonl"
+    dummy.write_text('{"sequence": 1}\n', encoding="utf-8")
+    res_bad = verify_audit_chain(dummy, legacy_timestamps_before=-5)
+    assert res_bad["valid"] is False
+    assert "invalid legacy_timestamps_before" in (res_bad["error_detail"] or "")
+
+    # Exercise forwarding against a real argus_ledger if available in this environment.
+    try:
+        from argus_ledger.ledger import AppendOnlyLedger  # type: ignore
+
+        ledger_path = tmp_path / "legacy_ts.jsonl"
+        ledger = AppendOnlyLedger(str(ledger_path))
+        ledger.append("tool_execution", "agent", {"step": 1})
+        ledger.append("tool_execution", "agent", {"step": 2})
+
+        # Create a 2-event valid chain with an intentional 1ms timestamp regression at seq 2
+        # by rewriting seq 2 timestamp + recomputing its canonical hash via argus_ledger.
+        lines = [json.loads(ln) for ln in ledger_path.read_text(encoding="utf-8").splitlines()]
+        from argus_ledger.ledger import _compute_event_hash  # type: ignore
+
+        lines[1]["timestamp"] = "2020-01-01T00:00:00+00:00"
+        lines[1]["event_hash"] = _compute_event_hash(
+            sequence=lines[1]["sequence"],
+            timestamp=lines[1]["timestamp"],
+            event_type=lines[1]["event_type"],
+            actor=lines[1]["actor"],
+            payload=lines[1]["payload"],
+            prev_hash=lines[1]["prev_hash"],
+        )
+        ledger_path.write_text("\n".join(json.dumps(r) for r in lines) + "\n", encoding="utf-8")
+
+        # Without cutoff (default strict): fails closed at seq 2.
+        strict_res = verify_audit_chain(ledger_path)
+        assert strict_res["valid"] is False
+        assert strict_res["first_broken_sequence"] == 2
+
+        # With cutoff <= 2: still fails closed (seq 2 is NOT strictly before cutoff).
+        tight_res = verify_audit_chain(ledger_path, legacy_timestamps_before=2)
+        assert tight_res["valid"] is False
+
+        # With cutoff = 3: accepts historic seq 2 regression and reports count=1.
+        ok_res = verify_audit_chain(ledger_path, legacy_timestamps_before=3)
+        assert ok_res["valid"] is True
+        assert ok_res["legacy_timestamp_regressions"] == 1
+        assert ok_res["total_events"] == 2
+    except ImportError:
+        pass
+

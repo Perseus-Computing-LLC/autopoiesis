@@ -395,8 +395,22 @@ def _verify_structural_jsonl_chain(ledger_path: Path) -> Dict[str, Any]:
 def verify_audit_chain(
     ledger_path: Path,
     argus_src: Optional[Path] = None,
+    legacy_timestamps_before: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Verify hash-chain continuity of a configured Argus audit ledger (fail-closed)."""
+    if legacy_timestamps_before is not None and (
+        isinstance(legacy_timestamps_before, bool)
+        or not isinstance(legacy_timestamps_before, int)
+        or legacy_timestamps_before < 0
+    ):
+        return {
+            "valid": False,
+            "verifier": "preflight",
+            "total_events": 0,
+            "first_broken_sequence": None,
+            "legacy_timestamp_regressions": 0,
+            "error_detail": f"invalid legacy_timestamps_before cutoff: {legacy_timestamps_before!r}",
+        }
     lp = Path(ledger_path)
     try:
         st = os.lstat(lp)
@@ -439,7 +453,13 @@ def verify_audit_chain(
         try:
             from argus_ledger.ledger import AppendOnlyLedger  # type: ignore
 
-            rep = AppendOnlyLedger(str(lp)).verify_chain()
+            ledger_obj = AppendOnlyLedger(str(lp))
+            if legacy_timestamps_before is not None:
+                rep = ledger_obj.verify_chain(
+                    legacy_timestamps_before=legacy_timestamps_before
+                )
+            else:
+                rep = ledger_obj.verify_chain()
             total_events = int(getattr(rep, "total_events", 0))
             if total_events == 0:
                 return {
@@ -447,6 +467,7 @@ def verify_audit_chain(
                     "verifier": getattr(rep, "verifier", "argus_ledger"),
                     "total_events": 0,
                     "first_broken_sequence": None,
+                    "legacy_timestamp_regressions": 0,
                     "error_detail": "audit ledger is empty (0 events); cannot verify chain continuity",
                 }
             return {
@@ -454,6 +475,9 @@ def verify_audit_chain(
                 "verifier": getattr(rep, "verifier", "argus_ledger"),
                 "total_events": total_events,
                 "first_broken_sequence": getattr(rep, "first_broken_sequence", None),
+                "legacy_timestamp_regressions": int(
+                    getattr(rep, "legacy_timestamp_regressions", 0) or 0
+                ),
                 "error_detail": getattr(rep, "error_detail", None),
             }
         except Exception as exc:
@@ -462,6 +486,7 @@ def verify_audit_chain(
                 "verifier": "argus_ledger",
                 "total_events": 0,
                 "first_broken_sequence": None,
+                "legacy_timestamp_regressions": 0,
                 "error_detail": f"argus verifier exception: {exc}",
             }
 

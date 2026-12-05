@@ -90,6 +90,7 @@ evaluation:
   # synthesizer_command: "sh -c 'claude -p \"$(cat \"$AUTOPOIESIS_PROMPT_FILE\")\"'"
   # outbound_gate_cmd: "python scripts/outbound_gate.py"
   # audit_ledger_path: "audit.jsonl"
+  # audit_legacy_timestamps_before: null
 
 deployment:
   branch: "main"
