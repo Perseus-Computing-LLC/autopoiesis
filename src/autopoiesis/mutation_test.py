@@ -219,6 +219,9 @@ def _parse_mutation_junit_counts(junit_path: Path) -> Optional[Tuple[int, int, i
     rank = {"passed": 0, "skipped": 1, "failed": 2, "error": 3}
     outcomes: Dict[str, str] = {}
     case_count = 0
+    raw_failures = 0
+    raw_errors = 0
+    raw_skipped = 0
     for case in root.iter("testcase"):
         case_count += 1
         classname = case.get("classname") or ""
@@ -228,28 +231,58 @@ def _parse_mutation_junit_counts(junit_path: Path) -> Optional[Tuple[int, int, i
         tid = f"{classname}::{name}" if classname else name
         outcome = "passed"
         for child in case:
+            if child.tag == "failure":
+                raw_failures += 1
+            elif child.tag == "error":
+                raw_errors += 1
+            elif child.tag == "skipped":
+                raw_skipped += 1
             kind = {"failure": "failed", "error": "error", "skipped": "skipped"}.get(child.tag)
             if kind and rank[kind] > rank[outcome]:
                 outcome = kind
         if tid not in outcomes or rank[outcome] > rank[outcomes[tid]]:
             outcomes[tid] = outcome
-    suites = list(root.iter("testsuite")) if root.tag != "testsuite" else [root]
-    if suites:
-        declared_total = 0
-        for s in suites:
-            raw_t = s.get("tests")
-            if raw_t is None:
-                return None
-            try:
-                declared_total += int(raw_t)
-            except ValueError:
-                return None
-        if declared_total != case_count:
-            return None
     passed = sum(1 for v in outcomes.values() if v == "passed")
     failed = sum(1 for v in outcomes.values() if v == "failed")
     error = sum(1 for v in outcomes.values() if v == "error")
     skipped = sum(1 for v in outcomes.values() if v == "skipped")
+
+    suites = list(root.iter("testsuite")) if root.tag != "testsuite" else [root]
+    if suites:
+        declared_total = 0
+        declared_failures = 0
+        declared_errors = 0
+        declared_skipped = 0
+        for s in suites:
+            raw_t = s.get("tests")
+            if raw_t is None:
+                return None
+            raw_f = s.get("failures")
+            raw_e = s.get("errors")
+            raw_sk = s.get("skipped")
+            try:
+                t_val = int(raw_t)
+                f_val = 0 if raw_f is None else int(raw_f)
+                e_val = 0 if raw_e is None else int(raw_e)
+                sk_val = 0 if raw_sk is None else int(raw_sk)
+            except ValueError:
+                return None
+            if min(t_val, f_val, e_val, sk_val) < 0:
+                return None
+            if t_val > 0 and sum(1 for _ in s.iter("testcase")) == 0:
+                return None
+            declared_total += t_val
+            declared_failures += f_val
+            declared_errors += e_val
+            declared_skipped += sk_val
+        if declared_total < case_count or (declared_total > 0 and case_count == 0):
+            return None
+        if (
+            raw_failures < declared_failures
+            or raw_errors < declared_errors
+            or raw_skipped < declared_skipped
+        ):
+            return None
     return passed, failed, error, skipped
 
 
