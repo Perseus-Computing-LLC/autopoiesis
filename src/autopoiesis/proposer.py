@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import shlex
+import stat
 import subprocess
 import sys
 import tempfile
@@ -272,8 +273,13 @@ def _git_control_snapshot(wt: Path) -> Optional[Dict[str, bytes]]:
         git_dir = (wt / git_dir).resolve()
 
     snap: Dict[str, bytes] = {}
-    if common_dir.is_symlink() or git_dir.is_symlink():
-        return None
+    for base_dir in (common_dir, git_dir):
+        try:
+            bst = os.lstat(base_dir)
+        except OSError:
+            return None
+        if stat.S_ISLNK(bst.st_mode) or not stat.S_ISDIR(bst.st_mode):
+            return None
     roots = [
         common_dir / "config",
         common_dir / "config.worktree",
@@ -289,13 +295,27 @@ def _git_control_snapshot(wt: Path) -> Optional[Dict[str, bytes]]:
         wt / ".git",
     ]
     for p in roots:
-        if p.is_symlink():
+        try:
+            pst = os.lstat(p)
+        except FileNotFoundError:
+            continue
+        except OSError:
             return None
-        if p.is_file():
+        if stat.S_ISLNK(pst.st_mode):
+            return None
+        if stat.S_ISREG(pst.st_mode):
             try:
-                snap[str(p)] = hashlib.sha256(p.read_bytes()).digest()
+                h = hashlib.sha256()
+                h.update(f"{stat.S_IMODE(pst.st_mode):o}:".encode("ascii"))
+                h.update(p.read_bytes())
+                snap[str(p)] = h.digest()
             except OSError:
                 return None
+        elif not stat.S_ISDIR(pst.st_mode):
+            return None
+
+    def _raise_walk_error(exc: OSError) -> None:
+        raise exc
 
     for subdir in (
         common_dir / "hooks",
@@ -303,24 +323,39 @@ def _git_control_snapshot(wt: Path) -> Optional[Dict[str, bytes]]:
         git_dir / "hooks",
         git_dir / "info",
     ):
-        if subdir.is_symlink():
-            return None
-        if not subdir.is_dir():
+        try:
+            sst = os.lstat(subdir)
+        except FileNotFoundError:
             continue
-        for dirpath, dirnames, filenames in os.walk(subdir, followlinks=False):
-            dp = Path(dirpath)
-            for dname in dirnames:
-                if (dp / dname).is_symlink():
+        except OSError:
+            return None
+        if stat.S_ISLNK(sst.st_mode):
+            return None
+        if not stat.S_ISDIR(sst.st_mode):
+            return None
+        try:
+            for dirpath, dirnames, filenames in os.walk(
+                subdir, followlinks=False, onerror=_raise_walk_error
+            ):
+                dp = Path(dirpath)
+                dst = os.lstat(dp)
+                if stat.S_ISLNK(dst.st_mode) or not stat.S_ISDIR(dst.st_mode):
                     return None
-            for fname in filenames:
-                hp = dp / fname
-                if hp.is_symlink():
-                    return None
-                if hp.is_file():
-                    try:
-                        snap[str(hp)] = hashlib.sha256(hp.read_bytes()).digest()
-                    except OSError:
+                for dname in dirnames:
+                    cdst = os.lstat(dp / dname)
+                    if stat.S_ISLNK(cdst.st_mode) or not stat.S_ISDIR(cdst.st_mode):
                         return None
+                for fname in filenames:
+                    hp = dp / fname
+                    hst = os.lstat(hp)
+                    if stat.S_ISLNK(hst.st_mode) or not stat.S_ISREG(hst.st_mode):
+                        return None
+                    h = hashlib.sha256()
+                    h.update(f"{stat.S_IMODE(hst.st_mode):o}:".encode("ascii"))
+                    h.update(hp.read_bytes())
+                    snap[str(hp)] = h.digest()
+        except OSError:
+            return None
     return snap
 
 

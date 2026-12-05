@@ -742,37 +742,57 @@ class SubprocessFitnessEvaluator(FitnessEvaluator):
         if is_git_worktree and toctou_breach is None:
             toctou_breach = verify_sandbox_after_evaluation(worktree, step_snap)
 
-        # 2. Run Synthetic Tests (isolated -P pytest env; re-verify sandbox after every test)
+        # 2. Run Synthetic Tests (isolated -P pytest env + JUnit XML; re-verify sandbox after every test)
         synthetic_passed = 0
         synthetic_failed = 0
         synth_env = _safe_pytest_env(sub_env)
         if toctou_breach is not None:
             synthetic_failed = max(len(synthetic_test_paths), 1)
         else:
-            for test_path in synthetic_test_paths:
-                try:
-                    res_synth = subprocess.run(
-                        _safe_pytest_argv(
-                            sys.executable, ["-q", "-p", "no:cacheprovider", str(test_path)]
-                        ),
-                        cwd=str(worktree),
-                        env=synth_env,
-                        capture_output=True,
-                        text=True,
-                        timeout=self.timeout_seconds,
-                    )
-                    if res_synth.returncode == 0:
-                        synthetic_passed += 1
-                    else:
+            with tempfile.TemporaryDirectory(prefix="autopoiesis_synth_junit_") as synth_tmp_dir:
+                for idx, test_path in enumerate(synthetic_test_paths):
+                    junit_file = Path(synth_tmp_dir) / f"synth_{idx}.xml"
+                    try:
+                        if junit_file.exists():
+                            junit_file.unlink()
+                        res_synth = subprocess.run(
+                            _safe_pytest_argv(
+                                sys.executable,
+                                [
+                                    "-q",
+                                    "-p",
+                                    "no:cacheprovider",
+                                    f"--rootdir={worktree}",
+                                    f"--junitxml={junit_file}",
+                                    str(test_path),
+                                ],
+                            ),
+                            cwd=str(worktree),
+                            env=synth_env,
+                            capture_output=True,
+                            text=True,
+                            timeout=self.timeout_seconds,
+                        )
+                        parsed = _parse_junit_xml(junit_file) if junit_file.is_file() else None
+                        if (
+                            res_synth.returncode == 0
+                            and parsed is not None
+                            and parsed["passed"] > 0
+                            and parsed["failed"] == 0
+                            and parsed["error"] == 0
+                            and parsed["skipped"] == 0
+                        ):
+                            synthetic_passed += 1
+                        else:
+                            synthetic_failed += 1
+                    except Exception:
                         synthetic_failed += 1
-                except Exception:
-                    synthetic_failed += 1
-                if is_git_worktree:
-                    step_err = verify_sandbox_after_evaluation(worktree, step_snap)
-                    if step_err is not None:
-                        toctou_breach = step_err
-                        synthetic_failed = max(synthetic_failed, 1)
-                        break
+                    if is_git_worktree:
+                        step_err = verify_sandbox_after_evaluation(worktree, step_snap)
+                        if step_err is not None:
+                            toctou_breach = step_err
+                            synthetic_failed = max(synthetic_failed, 1)
+                            break
 
         # 3. Differential Mutation Testing (when enabled or required)
         mutation_kill_score: Optional[float] = None
