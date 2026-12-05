@@ -160,3 +160,57 @@ def test_golden_suite_ignores_synthetic_tests_directory(tmp_path: Path):
     assert rep.test_pass_rate == 1.0
     assert rep.synthetic_tests_passed == 0
     assert rep.synthetic_tests_failed == 1
+
+
+def test_parse_junit_xml_accepts_pytest9_subtests_and_rejects_header_lies(tmp_path: Path):
+    from autopoiesis.mutation_test import _parse_mutation_junit_counts
+
+    # Valid pytest >= 9.0 JUnit XML where built-in subtests increments tests="8" for 2 testcases
+    subtest_xml = tmp_path / "subtests.xml"
+    subtest_xml.write_text(
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<testsuites name="pytest tests">'
+        '<testsuite name="pytest" errors="0" failures="0" skipped="0" tests="8" time="0.1">'
+        '<testcase classname="tests.test_sub" name="test_one" time="0.05" />'
+        '<testcase classname="tests.test_sub" name="test_two" time="0.05" />'
+        '</testsuite></testsuites>',
+        encoding="utf-8",
+    )
+    parsed = _parse_junit_xml(subtest_xml)
+    assert parsed is not None
+    assert parsed["passed"] == 2
+    assert parsed["failed"] == 0
+    assert _parse_mutation_junit_counts(subtest_xml) == (2, 0, 0, 0)
+
+    # Forged header: declared_total < case_count -> rejected fail-closed
+    under_xml = tmp_path / "under.xml"
+    under_xml.write_text(
+        '<testsuite name="pytest" errors="0" failures="0" skipped="0" tests="1">'
+        '<testcase classname="t" name="test_a" time="0.01" />'
+        '<testcase classname="t" name="test_b" time="0.01" />'
+        '</testsuite>',
+        encoding="utf-8",
+    )
+    assert _parse_junit_xml(under_xml) is None
+    assert _parse_mutation_junit_counts(under_xml) is None
+
+    # Forged/truncated header: tests="2" with zero testcase nodes -> rejected fail-closed
+    empty_cases = tmp_path / "empty_cases.xml"
+    empty_cases.write_text(
+        '<testsuite name="pytest" errors="0" failures="0" skipped="0" tests="2"></testsuite>',
+        encoding="utf-8",
+    )
+    assert _parse_junit_xml(empty_cases) is None
+    assert _parse_mutation_junit_counts(empty_cases) is None
+
+    # Header claims errors="1" with no error testcase -> rejected fail-closed
+    hidden_err = tmp_path / "hidden_err.xml"
+    hidden_err.write_text(
+        '<testsuite name="pytest" errors="1" failures="0" skipped="0" tests="2">'
+        '<testcase classname="t" name="test_a" time="0.01" />'
+        '</testsuite>',
+        encoding="utf-8",
+    )
+    assert _parse_junit_xml(hidden_err) is None
+    assert _parse_mutation_junit_counts(hidden_err) is None
+

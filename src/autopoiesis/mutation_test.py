@@ -233,23 +233,42 @@ def _parse_mutation_junit_counts(junit_path: Path) -> Optional[Tuple[int, int, i
                 outcome = kind
         if tid not in outcomes or rank[outcome] > rank[outcomes[tid]]:
             outcomes[tid] = outcome
+    passed = sum(1 for v in outcomes.values() if v == "passed")
+    failed = sum(1 for v in outcomes.values() if v == "failed")
+    error = sum(1 for v in outcomes.values() if v == "error")
+    skipped = sum(1 for v in outcomes.values() if v == "skipped")
+
     suites = list(root.iter("testsuite")) if root.tag != "testsuite" else [root]
     if suites:
         declared_total = 0
+        declared_failures = 0
+        declared_errors = 0
+        declared_skipped = 0
         for s in suites:
             raw_t = s.get("tests")
             if raw_t is None:
                 return None
             try:
-                declared_total += int(raw_t)
+                t_val = int(raw_t)
+                f_val = int(s.get("failures") or 0)
+                e_val = int(s.get("errors") or 0)
+                sk_val = int(s.get("skipped") or 0)
             except ValueError:
                 return None
-        if declared_total != case_count:
+            if min(t_val, f_val, e_val, sk_val) < 0:
+                return None
+            declared_total += t_val
+            declared_failures += f_val
+            declared_errors += e_val
+            declared_skipped += sk_val
+        if declared_total < case_count or (declared_total > 0 and case_count == 0):
             return None
-    passed = sum(1 for v in outcomes.values() if v == "passed")
-    failed = sum(1 for v in outcomes.values() if v == "failed")
-    error = sum(1 for v in outcomes.values() if v == "error")
-    skipped = sum(1 for v in outcomes.values() if v == "skipped")
+        if (
+            (declared_failures > 0 and failed == 0)
+            or (declared_errors > 0 and error == 0)
+            or (declared_skipped > 0 and skipped == 0)
+        ):
+            return None
     return passed, failed, error, skipped
 
 

@@ -341,25 +341,48 @@ def _parse_junit_xml(junit_path: Path) -> Optional[Dict[str, Any]]:
         if tid not in outcomes or _OUTCOME_RANK[outcome] > _OUTCOME_RANK[outcomes[tid]["outcome"]]:
             outcomes[tid] = {"outcome": outcome, "message": message}
 
-    # Verify reported <testsuite tests="N"> totals agree with parsed <testcase> nodes.
+    passed = sum(1 for v in outcomes.values() if v["outcome"] == "passed")
+    failed = sum(1 for v in outcomes.values() if v["outcome"] == "failed")
+    error = sum(1 for v in outcomes.values() if v["outcome"] == "error")
+    skipped = sum(1 for v in outcomes.values() if v["outcome"] == "skipped")
+
+    # Verify reported <testsuite> header totals are consistent with parsed <testcase> nodes.
+    # Note: pytest >= 9.0 built-in subtests increments <testsuite tests="N"> per subtest
+    # without emitting separate <testcase> elements for passing subtests, so
+    # declared_total >= case_count is valid while declared_total < case_count or missing
+    # cases/failures/errors/skips are rejected fail-closed.
     suites = list(root.iter("testsuite")) if root.tag != "testsuite" else [root]
     if suites:
         declared_total = 0
+        declared_failures = 0
+        declared_errors = 0
+        declared_skipped = 0
         for s in suites:
             raw_t = s.get("tests")
             if raw_t is None:
                 return None
             try:
-                declared_total += int(raw_t)
+                t_val = int(raw_t)
+                f_val = int(s.get("failures") or 0)
+                e_val = int(s.get("errors") or 0)
+                sk_val = int(s.get("skipped") or 0)
             except ValueError:
                 return None
-        if declared_total != case_count:
+            if min(t_val, f_val, e_val, sk_val) < 0:
+                return None
+            declared_total += t_val
+            declared_failures += f_val
+            declared_errors += e_val
+            declared_skipped += sk_val
+        if declared_total < case_count or (declared_total > 0 and case_count == 0):
+            return None
+        if (
+            (declared_failures > 0 and failed == 0)
+            or (declared_errors > 0 and error == 0)
+            or (declared_skipped > 0 and skipped == 0)
+        ):
             return None
 
-    passed = sum(1 for v in outcomes.values() if v["outcome"] == "passed")
-    failed = sum(1 for v in outcomes.values() if v["outcome"] == "failed")
-    error = sum(1 for v in outcomes.values() if v["outcome"] == "error")
-    skipped = sum(1 for v in outcomes.values() if v["outcome"] == "skipped")
     failed_test_ids = sorted(
         tid for tid, v in outcomes.items() if v["outcome"] in ("failed", "error")
     )
