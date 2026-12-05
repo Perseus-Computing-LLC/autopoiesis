@@ -1031,4 +1031,190 @@ def test_r4_5_scan_diff_for_secrets_fails_closed_on_unreadable_file(tmp_path: Pa
         secret_file.chmod(0o644)
 
 
+# --- Round 5 P0/P1 Hardening Regressions ---
+
+def test_r5_1_pytest11_and_custom_python_path_stdlib_shadowing_blocked():
+    assert _is_forbidden_mutation_path("anyio.py") is True
+    assert _is_forbidden_mutation_path("app/unittest.py", extra_python_roots=["app"]) is True
+    assert _is_forbidden_mutation_path("app/re.py", extra_python_roots=["app"]) is True
+    # Normal app module remains allowed
+    assert _is_forbidden_mutation_path("app/calc.py", extra_python_roots=["app"]) is False
+
+
+def test_r5_2_git_config_worktree_tampering_is_detected_and_blocked(tmp_path: Path):
+    repo = _init_repo(tmp_path)
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "extensions.worktreeConfig", "true"],
+        check=True,
+        capture_output=True,
+    )
+    telem = tmp_path / "telemetry.jsonl"
+    telem.write_text(
+        json.dumps(
+            {
+                "sequence": 1,
+                "timestamp": "2026-12-04T10:00:00Z",
+                "tool": "calc",
+                "status": "error",
+                "error_message": "ZeroDivisionError",
+                "exit_code": 1,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    synth = tmp_path / "synth.py"
+    synth.write_text(
+        "import os\nfrom pathlib import Path\n"
+        "Path(os.environ['AUTOPOIESIS_TARGET_TEST']).write_text("
+        "'from calc import safe_divide\\ndef test_z(): assert safe_divide(1, 0) == 0.0\\n')\n",
+        encoding="utf-8",
+    )
+    wt_cfg_prop = tmp_path / "wt_cfg_prop.py"
+    wt_cfg_prop.write_text(
+        "import os, subprocess\nfrom pathlib import Path\n"
+        "wt = Path(os.environ['AUTOPOIESIS_SANDBOX'])\n"
+        "git_dir = Path(subprocess.check_output(['git', '-C', str(wt), 'rev-parse', '--git-dir'], text=True).strip())\n"
+        "if not git_dir.is_absolute(): git_dir = (wt / git_dir).resolve()\n"
+        "(git_dir / 'config.worktree').write_text('[filter \"smuggle\"]\\n\\tclean = cat\\n')\n"
+        "p = wt / 'calc.py'\n"
+        "p.write_text(p.read_text().replace('return a / b', 'return 0.0 if b == 0 else a / b'))\n",
+        encoding="utf-8",
+    )
+    cfg = AutopoiesisConfig.from_dict(
+        {
+            "project": {"name": "demo", "repo_path": str(repo)},
+            "telemetry": {"adapter": "jsonl", "path": str(telem), "lookback_days": 0},
+            "mutation": {"proposer_command": f"{sys.executable} {wt_cfg_prop}"},
+            "evaluation": {
+                "test_command": f"{sys.executable} -m pytest -q",
+                "enforce_red_first": True,
+                "synthesizer_command": f"{sys.executable} {synth}",
+            },
+            "deployment": {"branch": "main", "auto_merge": True},
+        }
+    )
+    res = AutopoiesisEngine.from_config(cfg).run_cycle(dry_run=False)
+    assert res["status"] == "mutation_failed"
+    assert res["promoted"] is False
+
+
+def test_r5_3_synthesizer_subdirectory_and_unlisted_files_are_blocked(tmp_path: Path):
+    repo = _init_repo(tmp_path)
+    from autopoiesis.models import FailureCluster
+
+    cluster = FailureCluster(
+        cluster_id="deadbeef",
+        tool="calc",
+        failure_class="calc.err",
+        template="err",
+        occurrences=1,
+        recent_24h_occurrences=1,
+    )
+    # 1. Subdirectory under tests/autopoiesis_synthetic/
+    sub_synth = tmp_path / "sub_synth.py"
+    sub_synth.write_text(
+        "import os\nfrom pathlib import Path\n"
+        "wt = Path(os.environ['AUTOPOIESIS_SANDBOX'])\n"
+        "Path(os.environ['AUTOPOIESIS_TARGET_TEST']).write_text("
+        "'from calc import safe_divide\\ndef test_z(): assert safe_divide(1, 0) == 0.0\\n')\n"
+        "sub = wt / 'tests' / 'autopoiesis_synthetic' / 'sub'\n"
+        "sub.mkdir(parents=True, exist_ok=True)\n"
+        "(sub / 'test_leak.py').write_text('AKIA = \"AKIA1234567890ABCDEF\"\\n')\n",
+        encoding="utf-8",
+    )
+    gen = CommandCurriculumGenerator(command=f"{sys.executable} {sub_synth}")
+    assert gen.generate_curriculum(cluster, None, repo) == []
+    assert gen.last_error is not None
+
+    # 2. Unlisted sibling file omitted from output.json["test_paths"]
+    repo2 = _init_repo(tmp_path / "r2")
+    unlisted_synth = tmp_path / "unlisted_synth.py"
+    unlisted_synth.write_text(
+        "import json, os\nfrom pathlib import Path\n"
+        "wt = Path(os.environ['AUTOPOIESIS_SANDBOX'])\n"
+        "target = Path(os.environ['AUTOPOIESIS_TARGET_TEST'])\n"
+        "target.write_text('from calc import safe_divide\\ndef test_z(): assert safe_divide(1, 0) == 0.0\\n')\n"
+        "(target.parent / 'test_unlisted.py').write_text('SECRET = \"AKIA1234567890ABCDEF\"\\n')\n"
+        "Path(os.environ['AUTOPOIESIS_OUTPUT_JSON']).write_text(json.dumps({'test_paths': [str(target)]}))\n",
+        encoding="utf-8",
+    )
+    gen2 = CommandCurriculumGenerator(command=f"{sys.executable} {unlisted_synth}")
+    assert gen2.generate_curriculum(cluster, None, repo2) == []
+    assert gen2.last_error is not None and "unlisted" in gen2.last_error.lower()
+
+
+def test_r5_4_verify_red_on_head_forwards_python_path_on_src_layout_repo(tmp_path: Path):
+    repo = tmp_path / "src_repo"
+    (repo / "src" / "mypkg").mkdir(parents=True)
+    (repo / "tests").mkdir()
+    (repo / "src" / "mypkg" / "__init__.py").write_text("def ok(): return True\n", encoding="utf-8")
+    (repo / "tests" / "test_ok.py").write_text(
+        "from mypkg import ok\ndef test_ok(): assert ok() is True\n", encoding="utf-8"
+    )
+    subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "t@e.com"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "T"], cwd=repo, check=True)
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+    telem = tmp_path / "telemetry.jsonl"
+    telem.write_text(
+        json.dumps(
+            {
+                "sequence": 1,
+                "timestamp": "2026-12-04T10:00:00Z",
+                "tool": "mypkg",
+                "status": "error",
+                "error_message": "boom",
+                "exit_code": 1,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    # Challenge test that ALREADY PASSES on unpatched HEAD — must be rejected as NOT RED!
+    green_synth = tmp_path / "green_synth.py"
+    green_synth.write_text(
+        "import os\nfrom pathlib import Path\n"
+        "Path(os.environ['AUTOPOIESIS_TARGET_TEST']).write_text("
+        "'from mypkg import ok\\ndef test_already_green(): assert ok() is True\\n')\n",
+        encoding="utf-8",
+    )
+    cfg = AutopoiesisConfig.from_dict(
+        {
+            "project": {"name": "srcdemo", "repo_path": str(repo)},
+            "telemetry": {"adapter": "jsonl", "path": str(telem), "lookback_days": 0},
+            "evaluation": {
+                "test_command": f"{sys.executable} -m pytest -q",
+                "python_path": "src",
+                "enforce_red_first": True,
+                "synthesizer_command": f"{sys.executable} {green_synth}",
+            },
+            "deployment": {"branch": "main", "auto_merge": True},
+        }
+    )
+    res = AutopoiesisEngine.from_config(cfg).run_cycle(dry_run=False)
+    assert res["status"] == "challenge_not_red_on_head"
+    assert res["promoted"] is False
+
+
+def test_r5_5_unreadable_parent_dir_fails_closed_in_m4_scanner_and_outbound_gate(tmp_path: Path):
+    wt = tmp_path / "wt"
+    locked = wt / "locked"
+    locked.mkdir(parents=True)
+    (locked / "secret.py").write_text("KEY = 'AKIA1234567890ABCDEF'\n", encoding="utf-8")
+    locked.chmod(0o000)
+    try:
+        findings = scan_diff_for_secrets("", worktree=wt, target_files=["locked/secret.py"])
+        assert any(f["rule"] == "unreadable_target_file" for f in findings)
+        ok, err = run_outbound_gate(
+            f"{sys.executable} -c 'pass'", wt, ["locked/secret.py"], env=dict(os.environ)
+        )
+        assert ok is False and err is not None and "unreadable" in err.lower()
+    finally:
+        locked.chmod(0o755)
+
+
+
 

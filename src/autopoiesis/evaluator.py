@@ -360,10 +360,18 @@ def _parse_junit_xml(junit_path: Path) -> Optional[Dict[str, Any]]:
 
 _SAFE_PYTEST_BOOTSTRAP = (
     "import os, sys, pytest\n"
-    "try:\n"
-    "    import pygments, pygments.lexers, pygments.formatters\n"
-    "except Exception:\n"
-    "    pass\n"
+    "for _mod in (\n"
+    "    'unittest', 'xml', 'xml.etree.ElementTree', 'difflib', 'argparse',\n"
+    "    'json', 're', 'inspect', 'traceback', 'doctest', 'faulthandler',\n"
+    "    'pdb', 'warnings', 'logging', 'pygments', 'pygments.lexers',\n"
+    "    'pygments.formatters', '_pytest.junitxml', '_pytest.unittest',\n"
+    "    '_pytest.doctest', '_pytest.assertion', '_pytest.terminal',\n"
+    "    '_pytest.python', '_pytest.runner', '_pytest.capture',\n"
+    "):\n"
+    "    try:\n"
+    "        __import__(_mod)\n"
+    "    except Exception:\n"
+    "        pass\n"
     "tp = os.environ.get('AUTOPOIESIS_TARGET_PYTHONPATH', '')\n"
     "if tp:\n"
     "    for p in reversed(tp.split(os.pathsep)):\n"
@@ -391,11 +399,12 @@ def _resolve_pytest_python(cmd_token: str) -> str:
 
 
 def _safe_pytest_env(base_env: Dict[str, str]) -> Dict[str, str]:
-    """Strip PYTHONPATH during Python/pytest bootstrap so worktree cannot shadow stdlib/pytest."""
+    """Strip PYTHONPATH and disable third-party pytest11 autoload so worktree cannot shadow pytest."""
     env = dict(base_env)
     target_pp = env.pop("PYTHONPATH", "")
     env.pop("PYTHONSTARTUP", None)
     env["PYTHONSAFEPATH"] = "1"
+    env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     if target_pp:
         env["AUTOPOIESIS_TARGET_PYTHONPATH"] = target_pp
@@ -806,7 +815,8 @@ class SubprocessFitnessEvaluator(FitnessEvaluator):
                 }
 
         # 4. OpSec Secret Scan & External Outbound Gate (M4)
-        # Include synthetic_test_paths because promotion commits all worktree files via `git add -A`.
+        # Include synthetic_test_paths AND every dirty/untracked file in git status because
+        # promotion commits the entire worktree via `git add -A`.
         opsec_targets: List[str] = list(mutation.target_files)
         wt_resolved = worktree.resolve()
         for sp in synthetic_test_paths:
@@ -820,6 +830,23 @@ class SubprocessFitnessEvaluator(FitnessEvaluator):
                     rel_sp = str(sp_path)
             if rel_sp not in opsec_targets:
                 opsec_targets.append(rel_sp)
+
+        if is_git_worktree:
+            from autopoiesis.proposer import _GIT_SAFE_CONFIG, _parse_porcelain_z
+
+            try:
+                st_raw = subprocess.run(
+                    ["git", *_GIT_SAFE_CONFIG, "-C", str(worktree), "status", "--porcelain", "-z", "-uall"],
+                    capture_output=True,
+                    check=True,
+                ).stdout
+                for _xy, dest, orig in _parse_porcelain_z(st_raw):
+                    for dirty in (dest, orig):
+                        if dirty and dirty not in opsec_targets:
+                            opsec_targets.append(dirty)
+            except (subprocess.CalledProcessError, OSError) as exc:
+                if toctou_breach is None:
+                    toctou_breach = f"failed inspecting worktree status before OpSec scan: {exc}"
 
         secret_findings = scan_diff_for_secrets(
             mutation.diff, worktree=worktree, target_files=opsec_targets

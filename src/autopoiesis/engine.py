@@ -45,6 +45,7 @@ class AutopoiesisEngine:
         auto_merge: bool = True,
         proposer_memory: Optional[ProposerMemory] = None,
         max_attempts_per_cluster: int = 0,
+        python_path: Optional[str] = None,
     ):
         self.telemetry_source = telemetry_source
         self.cluster_engine = cluster_engine
@@ -59,6 +60,7 @@ class AutopoiesisEngine:
         self.auto_merge = auto_merge
         self.proposer_memory = proposer_memory
         self.max_attempts_per_cluster = max_attempts_per_cluster
+        self.python_path = python_path
 
     @classmethod
     def from_config(
@@ -100,6 +102,7 @@ class AutopoiesisEngine:
                     timeout_seconds=config.mutation.proposer_timeout_seconds,
                     env_strip=config.evaluation.env_strip,
                     env_passthrough=config.mutation.proposer_env_passthrough,
+                    python_path=config.evaluation.python_path,
                 )
             else:
                 mutation_engine = PatchApplicatorMutationEngine(repo_name=config.project.name)
@@ -156,6 +159,7 @@ class AutopoiesisEngine:
             auto_merge=config.deployment.auto_merge,
             proposer_memory=proposer_memory,
             max_attempts_per_cluster=config.mutation.max_attempts_per_cluster,
+            python_path=config.evaluation.python_path,
         )
 
     def _promote(
@@ -260,9 +264,22 @@ class AutopoiesisEngine:
                     if is_git_sandbox
                     else None
                 )
-                is_red = self.curriculum_generator.verify_red_on_head(
-                    synthetic_tests, sandbox_path
-                )
+                red_pp: Optional[str] = self.python_path
+                if red_pp is None:
+                    red_pp = getattr(self.fitness_evaluator, "python_path", None)
+                red_sig = inspect.signature(self.curriculum_generator.verify_red_on_head)
+                if red_pp and "pythonpath" in red_sig.parameters:
+                    pp_obj = Path(red_pp)
+                    resolved_red_pp = str(
+                        pp_obj if pp_obj.is_absolute() else (Path(sandbox_path) / pp_obj)
+                    )
+                    is_red = self.curriculum_generator.verify_red_on_head(
+                        synthetic_tests, sandbox_path, pythonpath=resolved_red_pp
+                    )
+                else:
+                    is_red = self.curriculum_generator.verify_red_on_head(
+                        synthetic_tests, sandbox_path
+                    )
                 red_tamper: Optional[str] = None
                 if is_git_sandbox:
                     red_tamper = verify_sandbox_after_evaluation(sandbox_path, red_snap)

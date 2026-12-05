@@ -157,24 +157,29 @@ def scan_diff_for_secrets(
         for rel in target_files:
             rel_norm = _normalize_rel_path(rel)
             raw_cand = wt_resolved / rel
-            if raw_cand.is_symlink():
+            try:
+                lst = os.lstat(raw_cand)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                _add_finding({"rule": "unreadable_target_file", "source": rel_norm, "line": 0})
+                continue
+            if stat.S_ISLNK(lst.st_mode):
                 _add_finding({"rule": "symlink_escape", "source": rel_norm, "line": 0})
                 continue
+            if stat.S_ISDIR(lst.st_mode):
+                _add_finding({"rule": "disallowed_directory_target", "source": rel_norm, "line": 0})
+                continue
+            if not stat.S_ISREG(lst.st_mode):
+                _add_finding({"rule": "disallowed_nonregular_target", "source": rel_norm, "line": 0})
+                continue
             try:
-                cand = raw_cand.resolve()
+                cand = raw_cand.resolve(strict=True)
             except OSError:
                 _add_finding({"rule": "unreadable_target_file", "source": rel_norm, "line": 0})
                 continue
             if not cand.is_relative_to(wt_resolved):
                 _add_finding({"rule": "sandbox_path_escape", "source": rel_norm, "line": 0})
-                continue
-            if raw_cand.is_dir() or cand.is_dir():
-                _add_finding({"rule": "disallowed_directory_target", "source": rel_norm, "line": 0})
-                continue
-            if not cand.exists():
-                continue
-            if not cand.is_file():
-                _add_finding({"rule": "disallowed_nonregular_target", "source": rel_norm, "line": 0})
                 continue
             try:
                 raw_bytes = cand.read_bytes()
@@ -208,17 +213,25 @@ def run_outbound_gate(
     paths_to_scan: List[str] = []
     for rel in target_files:
         raw_cand = wt_resolved / rel
-        if raw_cand.is_symlink():
+        try:
+            lst = os.lstat(raw_cand)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return (False, f"target file is unreadable: {rel}")
+        if stat.S_ISLNK(lst.st_mode):
             return (False, f"target file is a symlink: {rel}")
-        cand = raw_cand.resolve()
+        if stat.S_ISDIR(lst.st_mode):
+            return (False, f"target path is a directory/nested repo: {rel}")
+        if not stat.S_ISREG(lst.st_mode):
+            return (False, f"target path is not a regular file: {rel}")
+        try:
+            cand = raw_cand.resolve(strict=True)
+        except OSError:
+            return (False, f"target file is unreadable: {rel}")
         if not cand.is_relative_to(wt_resolved):
             return (False, f"target file escapes sandbox worktree: {rel}")
-        if raw_cand.is_dir() or cand.is_dir():
-            return (False, f"target path is a directory/nested repo: {rel}")
-        if cand.exists():
-            if not cand.is_file():
-                return (False, f"target path is not a regular file: {rel}")
-            paths_to_scan.append(str(cand))
+        paths_to_scan.append(str(cand))
 
     if not paths_to_scan:
         return (True, None)

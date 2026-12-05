@@ -61,6 +61,8 @@ _SAFE_GIT_CONFIG = (
     "-c",
     "core.hooksPath=/dev/null",
     "-c",
+    "core.attributesFile=/dev/null",
+    "-c",
     "diff.external=",
     "-c",
     "core.fsmonitor=false",

@@ -144,6 +144,45 @@ DEFAULT_MUTATION_ENV_STRIP: Tuple[str, ...] = (
 )
 
 
+_SAFE_MUTATION_PYTEST_BOOTSTRAP = (
+    "import os, sys, pytest\n"
+    "for _mod in (\n"
+    "    'unittest', 'xml', 'xml.etree.ElementTree', 'difflib', 'argparse',\n"
+    "    'json', 're', 'inspect', 'traceback', 'doctest', 'faulthandler',\n"
+    "    'pdb', 'warnings', 'logging', 'pygments', 'pygments.lexers',\n"
+    "    'pygments.formatters', '_pytest.junitxml', '_pytest.unittest',\n"
+    "    '_pytest.doctest', '_pytest.assertion', '_pytest.terminal',\n"
+    "    '_pytest.python', '_pytest.runner', '_pytest.capture',\n"
+    "):\n"
+    "    try:\n"
+    "        __import__(_mod)\n"
+    "    except Exception:\n"
+    "        pass\n"
+    "tp = os.environ.get('AUTOPOIESIS_TARGET_PYTHONPATH', '')\n"
+    "if tp:\n"
+    "    for p in reversed(tp.split(os.pathsep)):\n"
+    "        if p and p not in sys.path:\n"
+    "            sys.path.insert(0, p)\n"
+    "sys.exit(pytest.main(sys.argv[1:]))\n"
+)
+
+
+def _resolve_mutation_pytest_python(cmd_token: str) -> str:
+    p = Path(cmd_token)
+    if p.is_file():
+        try:
+            first_line = p.read_text(encoding="utf-8", errors="ignore").splitlines()[0]
+            if first_line.startswith("#!"):
+                shebang_tokens = shlex.split(first_line[2:].strip())
+                if shebang_tokens:
+                    if Path(shebang_tokens[0]).name == "env" and len(shebang_tokens) >= 2:
+                        return shebang_tokens[1]
+                    return shebang_tokens[0]
+        except Exception:
+            pass
+    return sys.executable
+
+
 class DifferentialMutationTester:
     """Applies mutation testing specifically to candidate diff delta lines."""
 
@@ -164,7 +203,7 @@ class DifferentialMutationTester:
         self.extra_test_commands = list(extra_test_commands) if extra_test_commands else []
 
     def _build_env(self) -> Dict[str, str]:
-        strip = set(self.env_strip)
+        strip = set(self.env_strip) | {"PYTHONSTARTUP"}
         env = {k: v for k, v in os.environ.items() if k not in strip}
         # no bytecode cache: a mutant has the size of the original and may be written within the same second,
         # which is all a cached .pyc is checked against
@@ -178,24 +217,24 @@ class DifferentialMutationTester:
         env["PYTHONPATH"] = f"{entry}:{existing_pp}" if existing_pp else entry
         return env
 
-    def _normalize_command(self, cmd: str) -> str:
+    def _normalize_command(self, cmd: str) -> Tuple[str, bool]:
         if cmd == "pytest":
             cmd = f"{sys.executable} -m pytest"
         elif cmd.startswith("pytest "):
             cmd = f"{sys.executable} -m {cmd}"
         if any(meta in cmd for meta in ("&&", "||", ";", "|", ">", "<", "\n")):
-            return cmd
+            return cmd, False
         try:
             tokens = shlex.split(cmd)
         except ValueError:
-            return cmd
+            return cmd, False
         if not tokens:
-            return cmd
+            return cmd, False
         is_pytest = Path(tokens[0]).name in ("pytest", "py.test") or (
             len(tokens) >= 3 and tokens[1] == "-m" and tokens[2] == "pytest"
         )
         if not is_pytest:
-            return cmd
+            return cmd, False
         has_no_cache = any(t in ("no:cacheprovider", "-pno:cacheprovider") for t in tokens)
         has_rootdir = any(t == "--rootdir" or t.startswith("--rootdir=") for t in tokens)
         extra: List[str] = []
@@ -203,12 +242,20 @@ class DifferentialMutationTester:
             extra.extend(["-p", "no:cacheprovider"])
         if not has_rootdir:
             extra.append(f"--rootdir={self.sandbox_path}")
-        if not extra:
-            return cmd
         if "--" in tokens:
             idx = tokens.index("--")
-            return shlex.join([*tokens[:idx], *extra, *tokens[idx:]])
-        return shlex.join([*tokens, *extra])
+            final_tokens = [*tokens[:idx], *extra, *tokens[idx:]]
+        else:
+            final_tokens = [*tokens, *extra]
+
+        if len(final_tokens) >= 3 and final_tokens[1] == "-m" and final_tokens[2] == "pytest":
+            py_exe = final_tokens[0]
+            py_args = final_tokens[3:]
+        else:
+            py_exe = _resolve_mutation_pytest_python(final_tokens[0])
+            py_args = final_tokens[1:]
+        wrapped = [py_exe, "-P", "-c", _SAFE_MUTATION_PYTEST_BOOTSTRAP, *py_args]
+        return shlex.join(wrapped), True
 
     def get_diff_lines(self, target_files: List[str]) -> Dict[Path, Set[int]]:
         """Parse git diff to extract modified line numbers per file."""
@@ -248,10 +295,19 @@ class DifferentialMutationTester:
     def run_tests(self, timeout_seconds: Optional[int] = None) -> bool:
         """Run test command(s) in sandbox. Returns True if all pass (exit 0)."""
         timeout = self.timeout_seconds if timeout_seconds is None else timeout_seconds
-        env = self._build_env()
+        base_env = self._build_env()
         commands = [self.test_command, *self.extra_test_commands]
         for raw_cmd in commands:
-            cmd = self._normalize_command(raw_cmd)
+            cmd, is_pytest = self._normalize_command(raw_cmd)
+            if is_pytest:
+                run_env = dict(base_env)
+                target_pp = run_env.pop("PYTHONPATH", "")
+                run_env["PYTHONSAFEPATH"] = "1"
+                run_env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
+                if target_pp:
+                    run_env["AUTOPOIESIS_TARGET_PYTHONPATH"] = target_pp
+            else:
+                run_env = base_env
             res = subprocess.run(
                 cmd,
                 shell=True,
@@ -259,7 +315,7 @@ class DifferentialMutationTester:
                 capture_output=True,
                 text=True,
                 timeout=timeout,
-                env=env,
+                env=run_env,
             )
             if res.returncode != 0:
                 return False

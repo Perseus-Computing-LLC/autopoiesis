@@ -67,24 +67,46 @@ _FORBIDDEN_SEGMENTS = frozenset(
     }
 )
 _FORBIDDEN_PREFIXES = (".github/", ".git/", "tests/autopoiesis_synthetic/")
+def _discover_pytest11_toplevels() -> frozenset[str]:
+    names: set[str] = set()
+    try:
+        from importlib import metadata as importlib_metadata
+
+        eps = importlib_metadata.entry_points()
+        group = eps.select(group="pytest11") if hasattr(eps, "select") else eps.get("pytest11", [])
+        for ep in group:
+            mod = str(getattr(ep, "value", "")).split(":", 1)[0].split(".", 1)[0].strip()
+            if mod:
+                names.add(mod)
+    except Exception:
+        pass
+    return frozenset(names)
+
+
 # Top-level module/package names that would shadow stdlib or pytest runtime dependencies
-# when placed at the worktree root or under src/lib.
-_FORBIDDEN_TOPLEVEL_MODULES = frozenset(getattr(sys, "stdlib_module_names", frozenset())) | frozenset(
-    {
-        "pytest",
-        "_pytest",
-        "pluggy",
-        "iniconfig",
-        "pygments",
-        "packaging",
-        "colorama",
-        "tomli",
-        "exceptiongroup",
-        "py",
-        "sitecustomize",
-        "usercustomize",
-        "conftest",
-    }
+# when placed at the worktree root or under configured python_path roots.
+_FORBIDDEN_TOPLEVEL_MODULES = (
+    frozenset(getattr(sys, "stdlib_module_names", frozenset()))
+    | _discover_pytest11_toplevels()
+    | frozenset(
+        {
+            "pytest",
+            "_pytest",
+            "pluggy",
+            "iniconfig",
+            "pygments",
+            "packaging",
+            "colorama",
+            "tomli",
+            "exceptiongroup",
+            "py",
+            "sitecustomize",
+            "usercustomize",
+            "conftest",
+            "anyio",
+            "typing_extensions",
+        }
+    )
 )
 _GIT_SAFE_CONFIG: Tuple[str, ...] = (
     "-c",
@@ -127,7 +149,10 @@ def _normalize_rel_path(rel_path: str) -> str:
     return norm.lstrip("/")
 
 
-def _is_forbidden_harness_or_startup_path(rel_path: str) -> bool:
+def _is_forbidden_harness_or_startup_path(
+    rel_path: str,
+    extra_python_roots: Optional[Sequence[str]] = None,
+) -> bool:
     """Return True if path touches pytest/git config, startup hooks, stdlib shadows, or .git/.github trees."""
     norm = _normalize_rel_path(rel_path)
     if not norm:
@@ -142,11 +167,23 @@ def _is_forbidden_harness_or_startup_path(rel_path: str) -> bool:
         return True
     if any(part in _FORBIDDEN_SEGMENTS for part in p.parts):
         return True
-    # Block top-level (or src/lib top-level) modules/packages shadowing Python stdlib or pytest deps.
+    # Block top-level (or src/lib/configured python_path top-level) modules/packages
+    # shadowing Python stdlib, pytest, or pytest11 plugin dependencies.
     parts = p.parts
     if parts:
-        check_parts = parts[1:] if len(parts) >= 2 and parts[0] in ("src", "lib") else parts
-        if check_parts:
+        candidate_slices: List[Tuple[str, ...]] = [parts]
+        if len(parts) >= 2 and parts[0] in ("src", "lib"):
+            candidate_slices.append(parts[1:])
+        for raw_root in (extra_python_roots or ()):
+            rn = _normalize_rel_path(str(raw_root)).rstrip("/")
+            if not rn:
+                continue
+            rparts = Path(rn).parts
+            if rparts and len(parts) > len(rparts) and parts[: len(rparts)] == rparts:
+                candidate_slices.append(parts[len(rparts) :])
+        for check_parts in candidate_slices:
+            if not check_parts:
+                continue
             first = check_parts[0]
             if len(check_parts) == 1:
                 stem = first.split(".", 1)[0]
@@ -159,9 +196,12 @@ def _is_forbidden_harness_or_startup_path(rel_path: str) -> bool:
     return False
 
 
-def _is_forbidden_mutation_path(rel_path: str) -> bool:
+def _is_forbidden_mutation_path(
+    rel_path: str,
+    extra_python_roots: Optional[Sequence[str]] = None,
+) -> bool:
     norm = _normalize_rel_path(rel_path)
-    if _is_forbidden_harness_or_startup_path(norm):
+    if _is_forbidden_harness_or_startup_path(norm, extra_python_roots=extra_python_roots):
         return True
     return any(norm.startswith(prefix) for prefix in _FORBIDDEN_PREFIXES)
 
@@ -232,12 +272,19 @@ def _git_control_snapshot(wt: Path) -> Optional[Dict[str, bytes]]:
         git_dir = (wt / git_dir).resolve()
 
     snap: Dict[str, bytes] = {}
+    if common_dir.is_symlink() or git_dir.is_symlink():
+        return None
     roots = [
         common_dir / "config",
+        common_dir / "config.worktree",
         common_dir / "info",
         common_dir / "info" / "exclude",
         common_dir / "info" / "attributes",
         git_dir / "config",
+        git_dir / "config.worktree",
+        git_dir / "info",
+        git_dir / "info" / "exclude",
+        git_dir / "info" / "attributes",
         git_dir / "HEAD",
         wt / ".git",
     ]
@@ -250,7 +297,12 @@ def _git_control_snapshot(wt: Path) -> Optional[Dict[str, bytes]]:
             except OSError:
                 return None
 
-    for subdir in (common_dir / "hooks", common_dir / "info"):
+    for subdir in (
+        common_dir / "hooks",
+        common_dir / "info",
+        git_dir / "hooks",
+        git_dir / "info",
+    ):
         if subdir.is_symlink():
             return None
         if not subdir.is_dir():
@@ -389,7 +441,10 @@ def _is_valid_synthetic_test_name(rel_path: str) -> bool:
     norm = _normalize_rel_path(rel_path)
     if norm.endswith("/"):
         return False
-    name = Path(norm).name
+    p = Path(norm)
+    if len(p.parts) != 3 or p.parts[0] != "tests" or p.parts[1] != "autopoiesis_synthetic":
+        return False
+    name = p.name
     return name.startswith("test_") and name.endswith(".py")
 
 
@@ -397,13 +452,13 @@ def _git_head_state(wt: Path) -> Optional[Tuple[str, str]]:
     """Return (HEAD commit SHA, symbolic branch name) or None if git state is unreadable."""
     try:
         head = subprocess.run(
-            ["git", "-C", str(wt), "rev-parse", "HEAD"],
+            ["git", *_GIT_SAFE_CONFIG, "-C", str(wt), "rev-parse", "HEAD"],
             capture_output=True,
             text=True,
             check=True,
         ).stdout.strip()
         branch = subprocess.run(
-            ["git", "-C", str(wt), "rev-parse", "--abbrev-ref", "HEAD"],
+            ["git", *_GIT_SAFE_CONFIG, "-C", str(wt), "rev-parse", "--abbrev-ref", "HEAD"],
             capture_output=True,
             text=True,
             check=True,
@@ -693,6 +748,7 @@ class CommandCurriculumGenerator(RedFirstCurriculumGenerator):
                     self.last_error = f"synthesizer corrupted sandbox git status: {exc}"
                     return []
                 synth_dir_resolved = synth_dir.resolve()
+                touched_synth_resolved: set[Path] = set()
                 for _xy, dest, orig in _parse_porcelain_z(st_raw):
                     for touched in (dest, orig):
                         if not touched:
@@ -718,6 +774,9 @@ class CommandCurriculumGenerator(RedFirstCurriculumGenerator):
                                 f"synthesizer created directory, symlink, or escaping path: {touched}"
                             )
                             return []
+                        touched_synth_resolved.add(raw_t.resolve())
+            else:
+                touched_synth_resolved = set()
 
             candidates: List[Path] = []
             synth_dir_resolved = synth_dir.resolve()
@@ -767,6 +826,15 @@ class CommandCurriculumGenerator(RedFirstCurriculumGenerator):
                     if synth_before.get(resolved) != digest_now:
                         candidates.append(resolved)
 
+            if touched_synth_resolved:
+                unlisted = touched_synth_resolved - set(candidates)
+                if unlisted:
+                    rels = sorted(p.relative_to(wt).as_posix() for p in unlisted)
+                    self.last_error = (
+                        f"synthesizer created unlisted synthetic file(s): {', '.join(rels)}"
+                    )
+                    return []
+
             return candidates
 
 
@@ -780,18 +848,21 @@ class CommandMutationEngine(MutationEngine):
         timeout_seconds: int = 300,
         env_strip: Optional[Sequence[str]] = None,
         env_passthrough: Optional[Sequence[str]] = None,
+        python_path: Optional[str] = None,
     ):
         self.repo_name = repo_name
         self.command = command
         self.timeout_seconds = timeout_seconds
         self.env_strip = env_strip
         self.env_passthrough = list(env_passthrough or [])
+        self.python_path = python_path
         self.last_error: Optional[str] = None
 
     @staticmethod
     def _collect_worktree_changes(
         sandbox_path: Path,
         protected_synthetic_tests: Sequence[Path],
+        extra_python_roots: Optional[Sequence[str]] = None,
     ) -> Tuple[List[str], List[str], str]:
         """Inspect git status & diff inside sandbox; separate allowed vs forbidden paths."""
         wt = Path(sandbox_path).resolve()
@@ -853,7 +924,7 @@ class CommandMutationEngine(MutationEngine):
                     forbidden.append(rel)
                 continue
 
-            if _is_forbidden_mutation_path(rel):
+            if _is_forbidden_mutation_path(rel, extra_python_roots=extra_python_roots):
                 forbidden.append(rel)
                 continue
 
@@ -1054,7 +1125,10 @@ class CommandMutationEngine(MutationEngine):
                 return None
 
         try:
-            allowed, forbidden, diff_text = self._collect_worktree_changes(wt, synth_list)
+            extra_roots = [self.python_path] if self.python_path else None
+            allowed, forbidden, diff_text = self._collect_worktree_changes(
+                wt, synth_list, extra_python_roots=extra_roots
+            )
         except (subprocess.CalledProcessError, OSError) as exc:
             self.last_error = f"failed inspecting sandbox git state: {exc}"
             return None
