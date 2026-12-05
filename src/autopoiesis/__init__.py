@@ -1,6 +1,6 @@
 """Autopoiesis: Recursive Self-Evolution Engine for Software Suites."""
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 from autopoiesis.curriculum import CurriculumGenerator, FileBasedCurriculumGenerator
 from autopoiesis.deployment import DeploymentManager, GitPromotionManager
@@ -16,6 +16,16 @@ from autopoiesis.models import (
     TelemetryEvent,
 )
 from autopoiesis.mutation import MutationEngine, PatchApplicatorMutationEngine, WorktreeManager
+from autopoiesis.proposer import (
+    CommandCurriculumGenerator,
+    CommandMutationEngine,
+    ProposerMemory,
+)
+from autopoiesis.security import (
+    run_outbound_gate,
+    scan_diff_for_secrets,
+    verify_audit_chain,
+)
 from autopoiesis.telemetry import (
     ArgusTelemetrySource,
     ClusterEngine,
@@ -39,6 +49,12 @@ __all__ = [
     "WorktreeManager",
     "MutationEngine",
     "PatchApplicatorMutationEngine",
+    "CommandCurriculumGenerator",
+    "CommandMutationEngine",
+    "ProposerMemory",
+    "scan_diff_for_secrets",
+    "run_outbound_gate",
+    "verify_audit_chain",
     "CurriculumGenerator",
     "FileBasedCurriculumGenerator",
     "FitnessEvaluator",

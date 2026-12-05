@@ -33,6 +33,8 @@ class FailureCluster:
     baseline_rate: float = 0.0
     is_transient: bool = False
     transient_retry_rate: float = 0.0
+    wilson_lower: float = 0.0
+    wilson_upper: float = 0.0
 
 
 @dataclasses.dataclass

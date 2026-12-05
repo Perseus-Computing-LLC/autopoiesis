@@ -17,6 +17,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from autopoiesis.models import FitnessReport, MutationProposal
 from autopoiesis.mutation_test import DifferentialMutationTester
+from autopoiesis.security import run_outbound_gate, scan_diff_for_secrets, verify_audit_chain
 
 DEFAULT_ENV_STRIP: Tuple[str, ...] = (
     "KIBISIS_PASSPHRASE",
@@ -320,7 +321,10 @@ def _parse_junit_xml(junit_path: Path) -> Optional[Dict[str, Any]]:
     for case in root.iter("testcase"):
         case_count += 1
         classname = case.get("classname") or ""
-        name = case.get("name") or ""
+        name = (case.get("name") or "").strip()
+        if not name:
+            # Pytest emits an unnamed <testcase time="..."/> sentinel on pytest.exit(..., returncode=0).
+            return None
         tid = f"{classname}::{name}" if classname else name
         raw_time = case.get("time")
         if raw_time is not None:
@@ -336,6 +340,21 @@ def _parse_junit_xml(junit_path: Path) -> Optional[Dict[str, Any]]:
                 outcome, message = kind, child.get("message") or ""
         if tid not in outcomes or _OUTCOME_RANK[outcome] > _OUTCOME_RANK[outcomes[tid]["outcome"]]:
             outcomes[tid] = {"outcome": outcome, "message": message}
+
+    # Verify reported <testsuite tests="N"> totals agree with parsed <testcase> nodes.
+    suites = list(root.iter("testsuite")) if root.tag != "testsuite" else [root]
+    if suites:
+        declared_total = 0
+        for s in suites:
+            raw_t = s.get("tests")
+            if raw_t is None:
+                return None
+            try:
+                declared_total += int(raw_t)
+            except ValueError:
+                return None
+        if declared_total != case_count:
+            return None
 
     passed = sum(1 for v in outcomes.values() if v["outcome"] == "passed")
     failed = sum(1 for v in outcomes.values() if v["outcome"] == "failed")
@@ -357,6 +376,88 @@ def _parse_junit_xml(junit_path: Path) -> Optional[Dict[str, Any]]:
     }
 
 
+_SAFE_PYTEST_BOOTSTRAP = (
+    "def _autopoiesis_bootstrap():\n"
+    "    import os, sys, pytest\n"
+    "    for _mod in (\n"
+    "        'unittest', 'xml', 'xml.etree.ElementTree', 'difflib', 'argparse',\n"
+    "        'json', 're', 'inspect', 'traceback', 'doctest', 'faulthandler',\n"
+    "        'pdb', 'warnings', 'logging', 'pygments', 'pygments.lexers',\n"
+    "        'pygments.formatters', '_pytest.junitxml', '_pytest.unittest',\n"
+    "        '_pytest.doctest', '_pytest.assertion', '_pytest.terminal',\n"
+    "        '_pytest.python', '_pytest.runner', '_pytest.capture',\n"
+    "    ):\n"
+    "        try:\n"
+    "            __import__(_mod)\n"
+    "        except Exception:\n"
+    "            pass\n"
+    "    class _AutopoiesisPytestGuard:\n"
+    "        def __init__(self):\n"
+    "            self.collection_finished = False\n"
+    "            self.collected = 0\n"
+    "            self.completed = 0\n"
+    "            self.aborted = False\n"
+    "        def pytest_collection_finish(self, session):\n"
+    "            self.collection_finished = True\n"
+    "            self.collected = len(getattr(session, 'items', []) or [])\n"
+    "        def pytest_runtest_logfinish(self, nodeid, location):\n"
+    "            self.completed += 1\n"
+    "        def pytest_sessionfinish(self, session, exitstatus):\n"
+    "            if getattr(session, 'shouldstop', False) or getattr(session, 'shouldfail', False):\n"
+    "                self.aborted = True\n"
+    "    tp = os.environ.get('AUTOPOIESIS_TARGET_PYTHONPATH', '')\n"
+    "    if tp:\n"
+    "        for p in reversed(tp.split(os.pathsep)):\n"
+    "            if p and p not in sys.path:\n"
+    "                sys.path.insert(0, p)\n"
+    "    guard = _AutopoiesisPytestGuard()\n"
+    "    rc = int(pytest.main(sys.argv[1:], plugins=[guard]))\n"
+    "    if rc == 0 and (\n"
+    "        not guard.collection_finished\n"
+    "        or guard.collected <= 0\n"
+    "        or guard.completed < guard.collected\n"
+    "        or guard.aborted\n"
+    "    ):\n"
+    "        rc = 2\n"
+    "    sys.exit(rc)\n"
+    "_autopoiesis_bootstrap()\n"
+)
+
+
+def _resolve_pytest_python(cmd_token: str) -> str:
+    """Resolve the Python interpreter for a pytest executable script (e.g. venv/bin/pytest)."""
+    p = Path(cmd_token)
+    if p.is_file():
+        try:
+            first_line = p.read_text(encoding="utf-8", errors="ignore").splitlines()[0]
+            if first_line.startswith("#!"):
+                shebang_tokens = shlex.split(first_line[2:].strip())
+                if shebang_tokens:
+                    if Path(shebang_tokens[0]).name == "env" and len(shebang_tokens) >= 2:
+                        return shebang_tokens[1]
+                    return shebang_tokens[0]
+        except Exception:
+            pass
+    return sys.executable
+
+
+def _safe_pytest_env(base_env: Dict[str, str]) -> Dict[str, str]:
+    """Strip PYTHONPATH and disable third-party pytest11 autoload so worktree cannot shadow pytest."""
+    env = dict(base_env)
+    target_pp = env.pop("PYTHONPATH", "")
+    env.pop("PYTHONSTARTUP", None)
+    env["PYTHONSAFEPATH"] = "1"
+    env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    if target_pp:
+        env["AUTOPOIESIS_TARGET_PYTHONPATH"] = target_pp
+    return env
+
+
+def _safe_pytest_argv(python_exe: str, pytest_args: List[str]) -> List[str]:
+    return [python_exe, "-P", "-c", _SAFE_PYTEST_BOOTSTRAP, *pytest_args]
+
+
 def _normalize_pytest_cmd(cmd: str) -> str:
     if cmd == "pytest":
         return f"{sys.executable} -m pytest"
@@ -366,7 +467,10 @@ def _normalize_pytest_cmd(cmd: str) -> str:
 
 
 def _prepare_pytest_command(
-    raw_cmd: str, worktree: Path, scratch_junit_path: Path
+    raw_cmd: str,
+    worktree: Path,
+    scratch_junit_path: Path,
+    ignore_paths: Optional[List[Path]] = None,
 ) -> Tuple[str, Optional[Path], bool]:
     """Rewrite a pytest command to emit JUnit XML and disable cacheprovider when safe."""
     cmd = _normalize_pytest_cmd(raw_cmd)
@@ -409,13 +513,27 @@ def _prepare_pytest_command(
     if junit_path is None:
         junit_path = scratch_junit_path
         extra.append(f"--junitxml={junit_path}")
+    for ig in ignore_paths or []:
+        ig_path = Path(ig)
+        if not ig_path.is_absolute():
+            ig_path = worktree / ig_path
+        extra.append(f"--ignore={ig_path}")
 
     if "--" in tokens:
         idx = tokens.index("--")
-        prepared = shlex.join([*tokens[:idx], *extra, *tokens[idx:]])
+        final_tokens = [*tokens[:idx], *extra, *tokens[idx:]]
     else:
-        prepared = shlex.join([*tokens, *extra])
-    return prepared, junit_path, True
+        final_tokens = [*tokens, *extra]
+
+    # Wrap pytest with -P bootstrap so worktree files cannot shadow stdlib or pytest deps.
+    if len(final_tokens) >= 3 and final_tokens[1] == "-m" and final_tokens[2] == "pytest":
+        wrapped = _safe_pytest_argv(final_tokens[0], final_tokens[3:])
+    elif Path(final_tokens[0]).name in ("pytest", "py.test"):
+        wrapped = _safe_pytest_argv(_resolve_pytest_python(final_tokens[0]), final_tokens[1:])
+    else:
+        wrapped = final_tokens
+
+    return shlex.join(wrapped), junit_path, True
 
 
 class FitnessEvaluator(abc.ABC):
@@ -444,6 +562,9 @@ class SubprocessFitnessEvaluator(FitnessEvaluator):
         python_path: Optional[str] = None,
         enable_mutation_testing: bool = False,
         min_mutation_kill_score: float = 0.0,
+        outbound_gate_cmd: Optional[str] = None,
+        audit_ledger_path: Optional[Path] = None,
+        argus_src: Optional[Path] = None,
     ):
         self.golden_test_cmd = golden_test_cmd
         self.benchmark_cmd = benchmark_cmd
@@ -452,6 +573,9 @@ class SubprocessFitnessEvaluator(FitnessEvaluator):
         self.python_path = python_path
         self.enable_mutation_testing = enable_mutation_testing
         self.min_mutation_kill_score = min_mutation_kill_score
+        self.outbound_gate_cmd = outbound_gate_cmd
+        self.audit_ledger_path = Path(audit_ledger_path) if audit_ledger_path else None
+        self.argus_src = Path(argus_src) if argus_src else None
 
     def _build_env(self, worktree: Path) -> Dict[str, str]:
         strip = set(self.env_strip)
@@ -466,7 +590,9 @@ class SubprocessFitnessEvaluator(FitnessEvaluator):
         sub_env["PYTHONPATH"] = f"{entry}:{existing_pp}" if existing_pp else entry
         return sub_env
 
-    def _run_golden_suite(self, worktree: Path) -> Dict[str, Any]:
+    def _run_golden_suite(
+        self, worktree: Path, ignore_paths: Optional[List[Path]] = None
+    ) -> Dict[str, Any]:
         sub_env = self._build_env(worktree)
         golden_stdout = ""
         golden_error: Optional[str] = None
@@ -477,9 +603,10 @@ class SubprocessFitnessEvaluator(FitnessEvaluator):
 
         with tempfile.TemporaryDirectory(prefix="autopoiesis_junit_") as tmp_dir:
             scratch_junit = Path(tmp_dir) / "golden.xml"
-            prepared_cmd, junit_path, _is_pytest = _prepare_pytest_command(
-                self.golden_test_cmd, worktree, scratch_junit
+            prepared_cmd, junit_path, is_pytest = _prepare_pytest_command(
+                self.golden_test_cmd, worktree, scratch_junit, ignore_paths=ignore_paths
             )
+            run_env = _safe_pytest_env(sub_env) if is_pytest else sub_env
             if junit_path is not None and junit_path.exists():
                 try:
                     junit_path.unlink()
@@ -492,7 +619,7 @@ class SubprocessFitnessEvaluator(FitnessEvaluator):
                     prepared_cmd,
                     shell=True,
                     cwd=str(worktree),
-                    env=sub_env,
+                    env=run_env,
                     capture_output=True,
                     text=True,
                     timeout=self.timeout_seconds,
@@ -552,6 +679,14 @@ class SubprocessFitnessEvaluator(FitnessEvaluator):
                     golden_failed = 1
                     pass_rate = 0.0
                 latency_ms = wall_latency_ms
+        elif is_pytest:
+            # Fail closed if pytest produced no readable/valid JUnit XML (e.g., sentinel/aborted run).
+            golden_passed = 0
+            golden_failed = 1
+            pass_rate = 0.0
+            if golden_error is None:
+                golden_error = "missing or invalid JUnit XML report from pytest"
+            latency_ms = wall_latency_ms
         else:
             golden_passed = 1 if returncode == 0 else 0
             golden_failed = 0 if returncode == 0 else 1
@@ -633,34 +768,87 @@ class SubprocessFitnessEvaluator(FitnessEvaluator):
             or any(_is_trivial_test_file(Path(p)) for p in synthetic_test_paths)
         )
 
-        # 1. Run Golden Test Suite (with JUnit XML parsing & isolated env)
-        golden = self._run_golden_suite(worktree)
+        from autopoiesis.proposer import (
+            snapshot_sandbox_for_evaluation,
+            verify_sandbox_after_evaluation,
+        )
+
+        is_git_worktree = (worktree / ".git").exists()
+        step_snap = (
+            snapshot_sandbox_for_evaluation(worktree, mutation.target_files, synthetic_test_paths)
+            if is_git_worktree
+            else None
+        )
+        toctou_breach: Optional[str] = None
+        if is_git_worktree and step_snap is None:
+            toctou_breach = "sandbox pre-evaluation integrity snapshot unavailable"
+
+        # 1. Run Golden Test Suite (with JUnit XML parsing & isolated env).
+        # Exclude ONLY this cycle's newly generated synthetic_test_paths so previously
+        # promoted synthetic tests remain part of the golden regression suite (matching baseline).
+        golden_ignores: List[Path] = [Path(p) for p in synthetic_test_paths]
+        golden = self._run_golden_suite(worktree, ignore_paths=golden_ignores)
         sub_env = golden["sub_env"]
 
-        # 2. Run Synthetic Tests (isolated env, no bytecode or pytest cache pollution)
+        if is_git_worktree and toctou_breach is None:
+            toctou_breach = verify_sandbox_after_evaluation(worktree, step_snap)
+
+        # 2. Run Synthetic Tests (isolated -P pytest env + JUnit XML; re-verify sandbox after every test)
         synthetic_passed = 0
         synthetic_failed = 0
-        for test_path in synthetic_test_paths:
-            try:
-                res_synth = subprocess.run(
-                    [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", str(test_path)],
-                    cwd=str(worktree),
-                    env=sub_env,
-                    capture_output=True,
-                    text=True,
-                    timeout=self.timeout_seconds,
-                )
-                if res_synth.returncode == 0:
-                    synthetic_passed += 1
-                else:
-                    synthetic_failed += 1
-            except Exception:
-                synthetic_failed += 1
+        synth_env = _safe_pytest_env(sub_env)
+        if toctou_breach is not None:
+            synthetic_failed = max(len(synthetic_test_paths), 1)
+        else:
+            with tempfile.TemporaryDirectory(prefix="autopoiesis_synth_junit_") as synth_tmp_dir:
+                for idx, test_path in enumerate(synthetic_test_paths):
+                    junit_file = Path(synth_tmp_dir) / f"synth_{idx}.xml"
+                    try:
+                        if junit_file.exists():
+                            junit_file.unlink()
+                        res_synth = subprocess.run(
+                            _safe_pytest_argv(
+                                sys.executable,
+                                [
+                                    "-q",
+                                    "-p",
+                                    "no:cacheprovider",
+                                    f"--rootdir={worktree}",
+                                    f"--junitxml={junit_file}",
+                                    str(test_path),
+                                ],
+                            ),
+                            cwd=str(worktree),
+                            env=synth_env,
+                            capture_output=True,
+                            text=True,
+                            timeout=self.timeout_seconds,
+                        )
+                        parsed = _parse_junit_xml(junit_file) if junit_file.is_file() else None
+                        if (
+                            res_synth.returncode == 0
+                            and parsed is not None
+                            and parsed["passed"] > 0
+                            and parsed["failed"] == 0
+                            and parsed["error"] == 0
+                            and parsed["skipped"] == 0
+                        ):
+                            synthetic_passed += 1
+                        else:
+                            synthetic_failed += 1
+                    except Exception:
+                        synthetic_failed += 1
+                    if is_git_worktree:
+                        step_err = verify_sandbox_after_evaluation(worktree, step_snap)
+                        if step_err is not None:
+                            toctou_breach = step_err
+                            synthetic_failed = max(synthetic_failed, 1)
+                            break
 
         # 3. Differential Mutation Testing (when enabled or required)
         mutation_kill_score: Optional[float] = None
         mutation_details: Optional[Dict[str, Any]] = None
-        if self.enable_mutation_testing or self.min_mutation_kill_score > 0:
+        if toctou_breach is None and (self.enable_mutation_testing or self.min_mutation_kill_score > 0):
             if mutation.diff.strip() and mutation.target_files:
                 golden_cmd = _normalize_pytest_cmd(self.golden_test_cmd)
                 extra_cmds = [
@@ -684,6 +872,10 @@ class SubprocessFitnessEvaluator(FitnessEvaluator):
                     "measured": kill_result.measured,
                     "reason": kill_result.reason,
                 }
+                if is_git_worktree:
+                    step_err = verify_sandbox_after_evaluation(worktree, step_snap)
+                    if step_err is not None:
+                        toctou_breach = step_err
             else:
                 mutation_details = {
                     "total_mutants": 0,
@@ -692,6 +884,78 @@ class SubprocessFitnessEvaluator(FitnessEvaluator):
                     "measured": False,
                     "reason": "mutation has empty diff or target_files",
                 }
+
+        # 4. OpSec Secret Scan & External Outbound Gate (M4)
+        # Include synthetic_test_paths AND every dirty/untracked file in git status because
+        # promotion commits the entire worktree via `git add -A`.
+        opsec_targets: List[str] = list(mutation.target_files)
+        wt_resolved = worktree.resolve()
+        for sp in synthetic_test_paths:
+            sp_path = Path(sp)
+            if sp_path.is_symlink():
+                rel_sp = str(sp_path)
+            else:
+                try:
+                    rel_sp = sp_path.resolve().relative_to(wt_resolved).as_posix()
+                except ValueError:
+                    rel_sp = str(sp_path)
+            if rel_sp not in opsec_targets:
+                opsec_targets.append(rel_sp)
+
+        if is_git_worktree:
+            from autopoiesis.proposer import (
+                _GIT_SAFE_CONFIG,
+                _parse_porcelain_z,
+                _verify_worktree_readable,
+            )
+
+            wt_err = _verify_worktree_readable(worktree)
+            if wt_err is not None and toctou_breach is None:
+                toctou_breach = wt_err
+            try:
+                st_res = subprocess.run(
+                    ["git", *_GIT_SAFE_CONFIG, "-C", str(worktree), "status", "--porcelain", "-z", "-uall"],
+                    capture_output=True,
+                    check=True,
+                )
+                if st_res.stderr.strip() and toctou_breach is None:
+                    toctou_breach = "git status reported stderr warning before OpSec scan"
+                for _xy, dest, orig in _parse_porcelain_z(st_res.stdout):
+                    for dirty in (dest, orig):
+                        if dirty and dirty not in opsec_targets:
+                            opsec_targets.append(dirty)
+            except (subprocess.CalledProcessError, OSError) as exc:
+                if toctou_breach is None:
+                    toctou_breach = f"failed inspecting worktree status before OpSec scan: {exc}"
+
+        secret_findings = scan_diff_for_secrets(
+            mutation.diff, worktree=worktree, target_files=opsec_targets
+        )
+        opsec_passed = len(secret_findings) == 0 and toctou_breach is None
+        outbound_gate_error: Optional[str] = (
+            f"Sandbox integrity breach during evaluation: {toctou_breach}"
+            if toctou_breach is not None
+            else None
+        )
+        if self.outbound_gate_cmd and opsec_passed:
+            gate_ok, outbound_gate_error = run_outbound_gate(
+                self.outbound_gate_cmd,
+                worktree=worktree,
+                target_files=opsec_targets,
+                env=sub_env,
+                timeout_seconds=min(self.timeout_seconds, 60),
+            )
+            if not gate_ok:
+                opsec_passed = False
+
+        # 5. Argus Audit Chain Continuity Check (M4)
+        audit_chain_valid = True
+        audit_chain_details: Optional[Dict[str, Any]] = None
+        if self.audit_ledger_path is not None:
+            audit_chain_details = verify_audit_chain(
+                self.audit_ledger_path, argus_src=self.argus_src
+            )
+            audit_chain_valid = bool(audit_chain_details["valid"])
 
         details: Dict[str, Any] = {
             "golden_stdout": golden["golden_stdout"],
@@ -703,7 +967,14 @@ class SubprocessFitnessEvaluator(FitnessEvaluator):
             "junit_test_time_ms": golden["junit_test_time_ms"],
             "noop_mutation": noop_mutation,
             "trivial_challenge": trivial_challenge,
+            "opsec": {
+                "passed": opsec_passed,
+                "findings": secret_findings,
+                "outbound_gate_error": outbound_gate_error,
+            },
         }
+        if audit_chain_details is not None:
+            details["audit_chain"] = audit_chain_details
         if mutation_details is not None:
             details["mutation_testing"] = mutation_details
 
@@ -717,8 +988,8 @@ class SubprocessFitnessEvaluator(FitnessEvaluator):
             target_defect_rate=0.0 if (synthetic_failed == 0 and not noop_mutation and not trivial_challenge) else 1.0,
             p95_latency_ms=golden["latency_ms"],
             memory_peak_mb=128.0,
-            opsec_passed=True,
-            audit_chain_valid=True,
+            opsec_passed=opsec_passed,
+            audit_chain_valid=audit_chain_valid,
             mutation_kill_score=mutation_kill_score,
             details=details,
         )

@@ -57,8 +57,24 @@ class PromotionError(RuntimeError):
     """The candidate was not put on the release branch. Nothing was attested."""
 
 
+_SAFE_GIT_CONFIG = (
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "core.attributesFile=/dev/null",
+    "-c",
+    "diff.external=",
+    "-c",
+    "core.fsmonitor=false",
+)
+
+
 def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess:
-    return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True)
+    return subprocess.run(
+        ["git", *_SAFE_GIT_CONFIG, "-C", str(cwd), *args],
+        capture_output=True,
+        text=True,
+    )
 
 
 def _atomic_write_text(path: Path, content: str) -> None:
@@ -442,7 +458,7 @@ class GitPromotionManager(DeploymentManager):
             f"Pareto verdict: zero_regression={verdict.zero_regression}, "
             f"defect_eliminated={verdict.defect_eliminated}."
         )
-        for step in (("add", "-A"), ("commit", "-m", commit_msg), ("rev-parse", "HEAD")):
+        for step in (("add", "-A"), ("commit", "--no-verify", "-m", commit_msg), ("rev-parse", "HEAD")):
             res = _git(worktree, *step)
             if res.returncode != 0:
                 raise PromotionError(

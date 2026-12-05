@@ -76,16 +76,26 @@ telemetry:
 
 mutation:
   sandbox_dir: ".autopoiesis/sandboxes"
+  proposer_memory_path: ".autopoiesis/proposer_memory.json"
+  max_attempts_per_cluster: 3
+  # proposer_command: "sh -c 'claude -p \"$(cat \"$AUTOPOIESIS_PROMPT_FILE\")\"'"
 
 evaluation:
   test_command: "pytest -q"
   max_latency_degradation_pct: 2.0
   prompt_token_dividend: 35
   enforce_red_first: true
+  enable_mutation_testing: false
+  min_mutation_kill_score: 0.0
+  # synthesizer_command: "sh -c 'claude -p \"$(cat \"$AUTOPOIESIS_PROMPT_FILE\")\"'"
+  # outbound_gate_cmd: "python scripts/outbound_gate.py"
+  # audit_ledger_path: "audit.jsonl"
 
 deployment:
   branch: "main"
-  auto_merge: true
+  auto_merge: false
+  # invariants_json_path: "active_invariants.json"
+  # invariants_txt_path: "active_invariants.txt"
 """
         config_path.write_text(content, encoding="utf-8")
         print(f"Initialized {config_path} successfully.")
@@ -112,9 +122,13 @@ deployment:
             telem_path = Path(config.project.repo_path) / telem_path
 
         if config.telemetry.adapter == "argus":
-            source: TelemetrySource = ArgusTelemetrySource(telem_path)
+            source: TelemetrySource = ArgusTelemetrySource(
+                telem_path, lookback_days=config.telemetry.lookback_days
+            )
         else:
-            source = JsonlTelemetrySource(telem_path)
+            source = JsonlTelemetrySource(
+                telem_path, lookback_days=config.telemetry.lookback_days
+            )
 
         events = list(source.iter_events())
         engine = ClusterEngine()
@@ -127,6 +141,7 @@ deployment:
             "project": config.project.name,
             "repo_path": str(config.project.repo_path),
             "telemetry_source": str(telem_path),
+            "lookback_days": config.telemetry.lookback_days,
             "events_ingested": len(events),
             "total_clusters": len(clusters),
             "deterministic_clusters": len(deterministic),
@@ -135,7 +150,11 @@ deployment:
                 {
                     "cluster_id": c.cluster_id,
                     "tool": c.tool,
+                    "failure_class": c.failure_class,
                     "occurrences": c.occurrences,
+                    "recent_24h_occurrences": c.recent_24h_occurrences,
+                    "baseline_rate": round(c.baseline_rate, 6),
+                    "wilson_ci": [round(c.wilson_lower, 6), round(c.wilson_upper, 6)],
                     "is_transient": c.is_transient,
                     "template": c.template,
                 }

@@ -80,7 +80,25 @@ class ParetoGate:
         # 4. Security & Cryptographic Integrity Check
         security_verified = candidate_report.opsec_passed and candidate_report.audit_chain_valid
         if not security_verified:
-            rejections.append("Security failure: OpSec violation or audit chain discontinuity.")
+            reasons: List[str] = []
+            if not candidate_report.opsec_passed:
+                opsec_info = candidate_report.details.get("opsec") or {}
+                findings = opsec_info.get("findings") or []
+                gate_err = opsec_info.get("outbound_gate_error")
+                if findings:
+                    rules = sorted({str(f.get("rule", "secret")) for f in findings})
+                    reasons.append(f"OpSec violation ({', '.join(rules)})")
+                elif gate_err:
+                    reasons.append(f"OpSec violation ({gate_err})")
+                else:
+                    reasons.append("OpSec violation")
+            if not candidate_report.audit_chain_valid:
+                chain_info = candidate_report.details.get("audit_chain") or {}
+                detail = chain_info.get("error_detail")
+                reasons.append(
+                    f"audit chain discontinuity ({detail})" if detail else "audit chain discontinuity"
+                )
+            rejections.append(f"Security failure: {' and '.join(reasons)}.")
 
         # 5. Differential Mutation Testing Check (Causal Minimality)
         mutation_testing_passed = True

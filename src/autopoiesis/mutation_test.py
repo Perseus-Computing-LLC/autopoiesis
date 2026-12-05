@@ -9,6 +9,8 @@ import os
 import shlex
 import subprocess
 import sys
+import tempfile
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
@@ -144,6 +146,113 @@ DEFAULT_MUTATION_ENV_STRIP: Tuple[str, ...] = (
 )
 
 
+_SAFE_MUTATION_PYTEST_BOOTSTRAP = (
+    "def _autopoiesis_bootstrap():\n"
+    "    import os, sys, pytest\n"
+    "    for _mod in (\n"
+    "        'unittest', 'xml', 'xml.etree.ElementTree', 'difflib', 'argparse',\n"
+    "        'json', 're', 'inspect', 'traceback', 'doctest', 'faulthandler',\n"
+    "        'pdb', 'warnings', 'logging', 'pygments', 'pygments.lexers',\n"
+    "        'pygments.formatters', '_pytest.junitxml', '_pytest.unittest',\n"
+    "        '_pytest.doctest', '_pytest.assertion', '_pytest.terminal',\n"
+    "        '_pytest.python', '_pytest.runner', '_pytest.capture',\n"
+    "    ):\n"
+    "        try:\n"
+    "            __import__(_mod)\n"
+    "        except Exception:\n"
+    "            pass\n"
+    "    class _AutopoiesisPytestGuard:\n"
+    "        def __init__(self):\n"
+    "            self.collection_finished = False\n"
+    "            self.collected = 0\n"
+    "            self.completed = 0\n"
+    "            self.aborted = False\n"
+    "        def pytest_collection_finish(self, session):\n"
+    "            self.collection_finished = True\n"
+    "            self.collected = len(getattr(session, 'items', []) or [])\n"
+    "        def pytest_runtest_logfinish(self, nodeid, location):\n"
+    "            self.completed += 1\n"
+    "        def pytest_sessionfinish(self, session, exitstatus):\n"
+    "            if getattr(session, 'shouldstop', False) or getattr(session, 'shouldfail', False):\n"
+    "                self.aborted = True\n"
+    "    tp = os.environ.get('AUTOPOIESIS_TARGET_PYTHONPATH', '')\n"
+    "    if tp:\n"
+    "        for p in reversed(tp.split(os.pathsep)):\n"
+    "            if p and p not in sys.path:\n"
+    "                sys.path.insert(0, p)\n"
+    "    guard = _AutopoiesisPytestGuard()\n"
+    "    rc = int(pytest.main(sys.argv[1:], plugins=[guard]))\n"
+    "    if rc == 0 and (\n"
+    "        not guard.collection_finished\n"
+    "        or guard.collected <= 0\n"
+    "        or guard.completed < guard.collected\n"
+    "        or guard.aborted\n"
+    "    ):\n"
+    "        rc = 2\n"
+    "    sys.exit(rc)\n"
+    "_autopoiesis_bootstrap()\n"
+)
+
+
+def _resolve_mutation_pytest_python(cmd_token: str) -> str:
+    p = Path(cmd_token)
+    if p.is_file():
+        try:
+            first_line = p.read_text(encoding="utf-8", errors="ignore").splitlines()[0]
+            if first_line.startswith("#!"):
+                shebang_tokens = shlex.split(first_line[2:].strip())
+                if shebang_tokens:
+                    if Path(shebang_tokens[0]).name == "env" and len(shebang_tokens) >= 2:
+                        return shebang_tokens[1]
+                    return shebang_tokens[0]
+        except Exception:
+            pass
+    return sys.executable
+
+
+def _parse_mutation_junit_counts(junit_path: Path) -> Optional[Tuple[int, int, int, int]]:
+    """Return (passed, failed, error, skipped) counts from a pytest JUnit XML file."""
+    try:
+        root = ET.parse(junit_path).getroot()
+    except (OSError, ET.ParseError):
+        return None
+    rank = {"passed": 0, "skipped": 1, "failed": 2, "error": 3}
+    outcomes: Dict[str, str] = {}
+    case_count = 0
+    for case in root.iter("testcase"):
+        case_count += 1
+        classname = case.get("classname") or ""
+        name = (case.get("name") or "").strip()
+        if not name:
+            return None
+        tid = f"{classname}::{name}" if classname else name
+        outcome = "passed"
+        for child in case:
+            kind = {"failure": "failed", "error": "error", "skipped": "skipped"}.get(child.tag)
+            if kind and rank[kind] > rank[outcome]:
+                outcome = kind
+        if tid not in outcomes or rank[outcome] > rank[outcomes[tid]]:
+            outcomes[tid] = outcome
+    suites = list(root.iter("testsuite")) if root.tag != "testsuite" else [root]
+    if suites:
+        declared_total = 0
+        for s in suites:
+            raw_t = s.get("tests")
+            if raw_t is None:
+                return None
+            try:
+                declared_total += int(raw_t)
+            except ValueError:
+                return None
+        if declared_total != case_count:
+            return None
+    passed = sum(1 for v in outcomes.values() if v == "passed")
+    failed = sum(1 for v in outcomes.values() if v == "failed")
+    error = sum(1 for v in outcomes.values() if v == "error")
+    skipped = sum(1 for v in outcomes.values() if v == "skipped")
+    return passed, failed, error, skipped
+
+
 class DifferentialMutationTester:
     """Applies mutation testing specifically to candidate diff delta lines."""
 
@@ -164,7 +273,7 @@ class DifferentialMutationTester:
         self.extra_test_commands = list(extra_test_commands) if extra_test_commands else []
 
     def _build_env(self) -> Dict[str, str]:
-        strip = set(self.env_strip)
+        strip = set(self.env_strip) | {"PYTHONSTARTUP"}
         env = {k: v for k, v in os.environ.items() if k not in strip}
         # no bytecode cache: a mutant has the size of the original and may be written within the same second,
         # which is all a cached .pyc is checked against
@@ -178,24 +287,26 @@ class DifferentialMutationTester:
         env["PYTHONPATH"] = f"{entry}:{existing_pp}" if existing_pp else entry
         return env
 
-    def _normalize_command(self, cmd: str) -> str:
+    def _normalize_command(
+        self, cmd: str, junit_path: Optional[Path] = None
+    ) -> Tuple[str, bool]:
         if cmd == "pytest":
             cmd = f"{sys.executable} -m pytest"
         elif cmd.startswith("pytest "):
             cmd = f"{sys.executable} -m {cmd}"
         if any(meta in cmd for meta in ("&&", "||", ";", "|", ">", "<", "\n")):
-            return cmd
+            return cmd, False
         try:
             tokens = shlex.split(cmd)
         except ValueError:
-            return cmd
+            return cmd, False
         if not tokens:
-            return cmd
+            return cmd, False
         is_pytest = Path(tokens[0]).name in ("pytest", "py.test") or (
             len(tokens) >= 3 and tokens[1] == "-m" and tokens[2] == "pytest"
         )
         if not is_pytest:
-            return cmd
+            return cmd, False
         has_no_cache = any(t in ("no:cacheprovider", "-pno:cacheprovider") for t in tokens)
         has_rootdir = any(t == "--rootdir" or t.startswith("--rootdir=") for t in tokens)
         extra: List[str] = []
@@ -203,12 +314,22 @@ class DifferentialMutationTester:
             extra.extend(["-p", "no:cacheprovider"])
         if not has_rootdir:
             extra.append(f"--rootdir={self.sandbox_path}")
-        if not extra:
-            return cmd
+        if junit_path is not None:
+            extra.append(f"--junitxml={junit_path}")
         if "--" in tokens:
             idx = tokens.index("--")
-            return shlex.join([*tokens[:idx], *extra, *tokens[idx:]])
-        return shlex.join([*tokens, *extra])
+            final_tokens = [*tokens[:idx], *extra, *tokens[idx:]]
+        else:
+            final_tokens = [*tokens, *extra]
+
+        if len(final_tokens) >= 3 and final_tokens[1] == "-m" and final_tokens[2] == "pytest":
+            py_exe = final_tokens[0]
+            py_args = final_tokens[3:]
+        else:
+            py_exe = _resolve_mutation_pytest_python(final_tokens[0])
+            py_args = final_tokens[1:]
+        wrapped = [py_exe, "-P", "-c", _SAFE_MUTATION_PYTEST_BOOTSTRAP, *py_args]
+        return shlex.join(wrapped), True
 
     def get_diff_lines(self, target_files: List[str]) -> Dict[Path, Set[int]]:
         """Parse git diff to extract modified line numbers per file."""
@@ -245,30 +366,68 @@ class DifferentialMutationTester:
             diff_lines[file_path] = lines
         return diff_lines
 
-    def run_tests(self, timeout_seconds: Optional[int] = None) -> bool:
-        """Run test command(s) in sandbox. Returns True if all pass (exit 0)."""
+    def run_tests(
+        self,
+        timeout_seconds: Optional[int] = None,
+        *,
+        baseline_counts: Optional[Dict[int, Tuple[int, int]]] = None,
+        record_counts: Optional[Dict[int, Tuple[int, int]]] = None,
+    ) -> bool:
+        """Run test command(s) in sandbox. Returns True if all pass without skip-bypass."""
         timeout = self.timeout_seconds if timeout_seconds is None else timeout_seconds
-        env = self._build_env()
+        base_env = self._build_env()
         commands = [self.test_command, *self.extra_test_commands]
-        for raw_cmd in commands:
-            cmd = self._normalize_command(raw_cmd)
-            res = subprocess.run(
-                cmd,
-                shell=True,
-                cwd=str(self.sandbox_path),
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-                env=env,
-            )
-            if res.returncode != 0:
-                return False
+        with tempfile.TemporaryDirectory(prefix="autopoiesis_mut_junit_") as tmp_dir:
+            for idx, raw_cmd in enumerate(commands):
+                junit_file = Path(tmp_dir) / f"mut_{idx}.xml"
+                cmd, is_pytest = self._normalize_command(raw_cmd, junit_path=junit_file)
+                if is_pytest:
+                    run_env = dict(base_env)
+                    target_pp = run_env.pop("PYTHONPATH", "")
+                    run_env["PYTHONSAFEPATH"] = "1"
+                    run_env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
+                    if target_pp:
+                        run_env["AUTOPOIESIS_TARGET_PYTHONPATH"] = target_pp
+                else:
+                    run_env = base_env
+                res = subprocess.run(
+                    cmd,
+                    shell=True,
+                    cwd=str(self.sandbox_path),
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
+                    env=run_env,
+                )
+                if res.returncode != 0:
+                    return False
+                if is_pytest:
+                    counts = (
+                        _parse_mutation_junit_counts(junit_file)
+                        if junit_file.is_file()
+                        else None
+                    )
+                    if counts is None:
+                        return False
+                    passed, failed, error, skipped = counts
+                    if passed <= 0 or failed > 0 or error > 0:
+                        return False
+                    # Extra commands (synthetic challenge tests) must never skip any tests.
+                    if idx > 0 and skipped > 0:
+                        return False
+                    if baseline_counts is not None and idx in baseline_counts:
+                        base_passed, base_skipped = baseline_counts[idx]
+                        if passed < base_passed or skipped > base_skipped:
+                            return False
+                    if record_counts is not None:
+                        record_counts[idx] = (passed, skipped)
         return True
 
     def evaluate(self, target_files: List[str], max_mutants: int = 50) -> MutationKillResult:
         # A mutant is "killed" when the tests fail on it. That only means something if they pass without it.
+        baseline_counts: Dict[int, Tuple[int, int]] = {}
         try:
-            baseline_green = self.run_tests()
+            baseline_green = self.run_tests(record_counts=baseline_counts)
         except subprocess.TimeoutExpired:
             return _not_measured("the tests timed out on the unmutated code")
         if not baseline_green:
@@ -329,7 +488,7 @@ class DifferentialMutationTester:
             # Apply mutant
             mutant.file_path.write_text(mutant.mutated_code, encoding="utf-8")
             try:
-                passed = self.run_tests()
+                passed = self.run_tests(baseline_counts=baseline_counts)
                 if not passed:
                     mutant.killed = True
                     killed_count += 1

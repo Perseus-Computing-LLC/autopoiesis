@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import abc
 import contextlib
+import os
+import shutil
+import stat
 import subprocess
 import uuid
 from pathlib import Path
@@ -15,9 +18,10 @@ from autopoiesis.models import FailureCluster, MutationProposal
 class WorktreeManager:
     """Manages ephemeral Git worktrees for safe, sandboxed mutation and evaluation."""
 
-    def __init__(self, repo_path: Path, worktree_base: Path):
+    def __init__(self, repo_path: Path, worktree_base: Path, release_branch: str = "main"):
         self.repo_path = Path(repo_path).resolve()
         self.worktree_base = Path(worktree_base).resolve()
+        self.release_branch = release_branch
         self.worktree_base.mkdir(parents=True, exist_ok=True)
 
     def create_sandbox(self, branch_name: str) -> Path:
@@ -43,17 +47,44 @@ class WorktreeManager:
     def remove_sandbox(self, sandbox_path: Path, branch_name: Optional[str] = None) -> None:
         """Safely prune and remove a worktree and its temporary branch."""
         inferred_branch = branch_name or sandbox_path.name
+        # Restore owner rwx on sandbox dirs in case an untrusted proposer ran chmod 0111/0000.
+        try:
+            st = os.lstat(sandbox_path)
+            if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
+                os.chmod(sandbox_path, 0o700)
+                for dirpath, dirnames, _ in os.walk(sandbox_path, followlinks=False):
+                    for dname in dirnames:
+                        dp = Path(dirpath) / dname
+                        try:
+                            dst = os.lstat(dp)
+                            if stat.S_ISDIR(dst.st_mode) and not stat.S_ISLNK(dst.st_mode):
+                                os.chmod(dp, 0o700)
+                        except OSError:
+                            pass
+        except OSError:
+            pass
+        safe_git = [
+            "git",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            "-C",
+            str(self.repo_path),
+        ]
         subprocess.run(
-            ["git", "-C", str(self.repo_path), "worktree", "remove", "--force", str(sandbox_path)],
+            [*safe_git, "worktree", "remove", "--force", str(sandbox_path)],
             capture_output=True, text=True
         )
+        if sandbox_path.exists():
+            shutil.rmtree(sandbox_path, ignore_errors=True)
         subprocess.run(
-            ["git", "-C", str(self.repo_path), "worktree", "prune"],
+            [*safe_git, "worktree", "prune"],
             capture_output=True, text=True
         )
-        if inferred_branch and inferred_branch != "main":
+        if inferred_branch and inferred_branch not in ("main", self.release_branch):
             subprocess.run(
-                ["git", "-C", str(self.repo_path), "branch", "-D", inferred_branch],
+                [*safe_git, "branch", "-D", inferred_branch],
                 capture_output=True, text=True
             )
 

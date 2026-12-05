@@ -37,18 +37,46 @@ class CurriculumGenerator(abc.ABC):
         if not test_paths:
             return False
 
-        strip = {"KIBISIS_PASSPHRASE", "KIBISIS_PASSPHRASE_FILE", "KIBISIS_SRC", "CI"}
+        strip = {"KIBISIS_PASSPHRASE", "KIBISIS_PASSPHRASE_FILE", "KIBISIS_SRC", "CI", "PYTHONSTARTUP"}
         sub_env = {k: v for k, v in os.environ.items() if k not in strip}
         sub_env["PYTHONDONTWRITEBYTECODE"] = "1"
-        pp = str(head_path)
+        sub_env["PYTHONSAFEPATH"] = "1"
+        sub_env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
+        pp_entries: List[str] = [str(head_path)]
         if pythonpath:
-            pp = f"{pp}:{pythonpath}"
-        existing_pp = sub_env.get("PYTHONPATH", "")
-        sub_env["PYTHONPATH"] = f"{pp}:{existing_pp}" if existing_pp else pp
+            pp_path = Path(pythonpath)
+            resolved_pp = pp_path if pp_path.is_absolute() else (head_path / pp_path)
+            pp_entries.insert(0, str(resolved_pp))
+        existing_pp = sub_env.pop("PYTHONPATH", "")
+        if existing_pp:
+            pp_entries.append(existing_pp)
+        sub_env["AUTOPOIESIS_TARGET_PYTHONPATH"] = os.pathsep.join(pp_entries)
+
+        bootstrap = (
+            "import os, sys, pytest\n"
+            "for _mod in (\n"
+            "    'unittest', 'xml', 'xml.etree.ElementTree', 'difflib', 'argparse',\n"
+            "    'json', 're', 'inspect', 'traceback', 'doctest', 'faulthandler',\n"
+            "    'pdb', 'warnings', 'logging', 'pygments', 'pygments.lexers',\n"
+            "    'pygments.formatters', '_pytest.junitxml', '_pytest.unittest',\n"
+            "    '_pytest.doctest', '_pytest.assertion', '_pytest.terminal',\n"
+            "    '_pytest.python', '_pytest.runner', '_pytest.capture',\n"
+            "):\n"
+            "    try:\n"
+            "        __import__(_mod)\n"
+            "    except Exception:\n"
+            "        pass\n"
+            "tp = os.environ.get('AUTOPOIESIS_TARGET_PYTHONPATH', '')\n"
+            "if tp:\n"
+            "    for p in reversed(tp.split(os.pathsep)):\n"
+            "        if p and p not in sys.path:\n"
+            "            sys.path.insert(0, p)\n"
+            "sys.exit(pytest.main(sys.argv[1:]))\n"
+        )
 
         any_failed = False
         for tp in test_paths:
-            cmd = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", str(tp)]
+            cmd = [sys.executable, "-P", "-c", bootstrap, "-q", "-p", "no:cacheprovider", str(tp)]
             try:
                 res = subprocess.run(
                     cmd,

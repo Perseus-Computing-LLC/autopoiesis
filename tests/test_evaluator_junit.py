@@ -140,3 +140,23 @@ def test_all_skipped_golden_suite_fails_closed_and_dashdash_cmd_works(tmp_path: 
     assert rep.golden_tests_failed == 1
     assert rep.test_pass_rate == 0.0
     assert rep.details["junit_counts"]["skipped"] == 1
+
+
+def test_golden_suite_ignores_synthetic_tests_directory(tmp_path: Path):
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_golden.py").write_text(
+        "def test_ok():\n    assert 1 + 1 == 2\n", encoding="utf-8"
+    )
+    synth_dir = tmp_path / "tests" / "autopoiesis_synthetic"
+    synth_dir.mkdir()
+    synth = synth_dir / "test_cluster_abc.py"
+    synth.write_text("def test_red():\n    assert 1 == 2\n", encoding="utf-8")
+
+    ev = SubprocessFitnessEvaluator(golden_test_cmd="pytest -q")
+    rep = ev.evaluate(_proposal(tmp_path), [synth])
+    # Golden suite must remain 1/1 passing and not double-count or fail on the synthetic challenge test
+    assert rep.golden_tests_passed == 1
+    assert rep.golden_tests_failed == 0
+    assert rep.test_pass_rate == 1.0
+    assert rep.synthetic_tests_passed == 0
+    assert rep.synthetic_tests_failed == 1
