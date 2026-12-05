@@ -218,9 +218,12 @@ def test_verify_audit_chain_and_evaluator_fail_closed_on_tampered_ledger(tmp_pat
     assert any("Security failure" in r and "audit chain discontinuity" in r for r in verdict.rejection_reasons)
 
 
-def test_audit_legacy_timestamps_before_config_validation_and_forwarding(tmp_path: Path):
+def test_audit_legacy_timestamps_before_config_validation_and_forwarding(tmp_path: Path, monkeypatch):
+    import types
     import pytest
     from autopoiesis.config import AutopoiesisConfig
+    from autopoiesis.engine import AutopoiesisEngine
+    from autopoiesis import security as sec_mod
 
     cfg = AutopoiesisConfig.from_dict(
         {
@@ -232,16 +235,106 @@ def test_audit_legacy_timestamps_before_config_validation_and_forwarding(tmp_pat
     )
     assert cfg.evaluation.audit_legacy_timestamps_before == 34938
 
-    for bad in (-1, True, False, "34938", 1.5):
+    for bad in (-1, 0, True, False, "34938", 1.5):
         with pytest.raises(ValueError, match="audit_legacy_timestamps_before"):
             AutopoiesisConfig.from_dict({"evaluation": {"audit_legacy_timestamps_before": bad}})
 
-    # Direct verify_audit_chain rejects invalid cutoffs fail-closed.
+    # Direct verify_audit_chain rejects invalid cutoffs (< 1) fail-closed and includes normalized schema.
     dummy = tmp_path / "dummy.jsonl"
-    dummy.write_text('{"sequence": 1}\n', encoding="utf-8")
-    res_bad = verify_audit_chain(dummy, legacy_timestamps_before=-5)
-    assert res_bad["valid"] is False
-    assert "invalid legacy_timestamps_before" in (res_bad["error_detail"] or "")
+    rec1 = {"sequence": 1, "prev_hash": "0" * 64, "event_hash": "a" * 64}
+    dummy.write_text(json.dumps(rec1) + "\n", encoding="utf-8")
+    for bad_cut in (-5, 0):
+        res_bad = verify_audit_chain(dummy, legacy_timestamps_before=bad_cut)
+        assert res_bad["valid"] is False
+        assert res_bad["legacy_timestamp_regressions"] == 0
+        assert "invalid legacy_timestamps_before" in (res_bad["error_detail"] or "")
+
+    # Fail closed when legacy_timestamps_before is set but argus_ledger is unavailable.
+    with monkeypatch.context() as mp:
+        mp.setattr(sec_mod, "_try_import_argus", lambda _src=None: (False, None))
+        res_unavail = verify_audit_chain(dummy, legacy_timestamps_before=10)
+        assert res_unavail["valid"] is False
+        assert res_unavail["legacy_timestamp_regressions"] == 0
+        assert "requires argus_ledger" in (res_unavail["error_detail"] or "")
+
+        # Structural fallback without cutoff returns normalized schema including legacy_timestamp_regressions.
+        res_struct = verify_audit_chain(dummy)
+        assert res_struct["valid"] is True
+        assert res_struct["legacy_timestamp_regressions"] == 0
+
+    # End-to-end wiring via AutopoiesisEngine.from_config -> SubprocessFitnessEvaluator -> verify_audit_chain
+    # using a fake argus_ledger module so this runs deterministically in CI even without argus_ledger installed.
+    seen_cutoffs = []
+
+    class _FakeReport:
+        valid = True
+        verifier = "fake_argus"
+        total_events = 2
+        first_broken_sequence = None
+        legacy_timestamp_regressions = 1
+        error_detail = None
+
+    class _FakeLedger:
+        def __init__(self, path):
+            self.path = path
+
+        def verify_chain(self, legacy_timestamps_before=None):
+            seen_cutoffs.append(legacy_timestamps_before)
+            return _FakeReport()
+
+    fake_pkg = types.ModuleType("argus_ledger")
+    fake_mod = types.ModuleType("argus_ledger.ledger")
+    fake_mod.AppendOnlyLedger = _FakeLedger
+
+    repo = tmp_path / "e2e_repo"
+    repo.mkdir()
+    (repo / "app.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+    (repo / "test_app.py").write_text("from app import add\ndef test_ok(): assert add(1, 2) == 3\n", encoding="utf-8")
+    subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "t@e.com"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "T"], cwd=repo, check=True)
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+    telem = tmp_path / "telem.jsonl"
+    telem.write_text(
+        json.dumps(
+            {
+                "sequence": 1,
+                "timestamp": "2026-12-04T10:00:00Z",
+                "tool": "app",
+                "status": "error",
+                "error_message": "boom",
+                "exit_code": 1,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    with monkeypatch.context() as mp:
+        mp.setitem(sys.modules, "argus_ledger", fake_pkg)
+        mp.setitem(sys.modules, "argus_ledger.ledger", fake_mod)
+        mp.setattr(sec_mod, "_try_import_argus", lambda _src=None: (True, None))
+        e2e_cfg = AutopoiesisConfig.from_dict(
+            {
+                "project": {"name": "demo", "repo_path": str(repo)},
+                "telemetry": {"adapter": "jsonl", "path": str(telem), "lookback_days": 0},
+                "evaluation": {
+                    "test_command": f"{sys.executable} -m pytest -q",
+                    "enforce_red_first": False,
+                    "audit_ledger_path": str(dummy),
+                    "audit_legacy_timestamps_before": 34938,
+                },
+                "deployment": {"branch": "main", "auto_merge": False},
+            }
+        )
+        cycle_res = AutopoiesisEngine.from_config(e2e_cfg).run_cycle(dry_run=True)
+        assert seen_cutoffs == [34938]
+        assert cycle_res["audit_chain"]["valid"] is True
+        assert cycle_res["audit_chain"]["legacy_timestamp_regressions"] == 1
+        assert cycle_res["audit_chain"]["total_events"] == 2
+        assert cycle_res["verdict"]["security_verified"] is True
 
     # Exercise forwarding against a real argus_ledger if available in this environment.
     try:
@@ -252,8 +345,6 @@ def test_audit_legacy_timestamps_before_config_validation_and_forwarding(tmp_pat
         ledger.append("tool_execution", "agent", {"step": 1})
         ledger.append("tool_execution", "agent", {"step": 2})
 
-        # Create a 2-event valid chain with an intentional 1ms timestamp regression at seq 2
-        # by rewriting seq 2 timestamp + recomputing its canonical hash via argus_ledger.
         lines = [json.loads(ln) for ln in ledger_path.read_text(encoding="utf-8").splitlines()]
         from argus_ledger.ledger import _compute_event_hash  # type: ignore
 
@@ -268,16 +359,13 @@ def test_audit_legacy_timestamps_before_config_validation_and_forwarding(tmp_pat
         )
         ledger_path.write_text("\n".join(json.dumps(r) for r in lines) + "\n", encoding="utf-8")
 
-        # Without cutoff (default strict): fails closed at seq 2.
         strict_res = verify_audit_chain(ledger_path)
         assert strict_res["valid"] is False
         assert strict_res["first_broken_sequence"] == 2
 
-        # With cutoff <= 2: still fails closed (seq 2 is NOT strictly before cutoff).
         tight_res = verify_audit_chain(ledger_path, legacy_timestamps_before=2)
         assert tight_res["valid"] is False
 
-        # With cutoff = 3: accepts historic seq 2 regression and reports count=1.
         ok_res = verify_audit_chain(ledger_path, legacy_timestamps_before=3)
         assert ok_res["valid"] is True
         assert ok_res["legacy_timestamp_regressions"] == 1
